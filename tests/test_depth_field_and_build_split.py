@@ -166,15 +166,31 @@ def test_build_split_offline_end_to_end_and_duplicate_guard(tmp_path):
         ship=False,
     )
     assert summary["rows"] == 2
+    assert summary["train_candidate_rows"] == 1
+    assert summary["held_out_probe_rows"] == 1
+    assert summary["accepted_long_with_critique"] == 1
+    assert summary["planned_long_rows"] == 1
     assert summary["columns"] == len(mix.ROWS_COLUMNS)
+    assert summary["by_depth"]["deep"]["accepted_with_critique"] == 1
     assert summary["by_depth"]["deep"]["critique_rate"] == 1.0
     assert summary["by_depth"]["deep"]["said"] == pytest.approx(0.28)
     assert (out_dir / "extracted_rows.parquet").exists()
+    assert (out_dir / "train_candidates.parquet").exists()
+    assert (out_dir / "held_out_probe.parquet").exists()
+    assert (out_dir / "held_out_probe_ids.json").exists()
     assert (out_dir / "audit_vs_lucia_v1.md").exists()
 
     tbl = pq.read_table(out_dir / "extracted_rows.parquet")
     assert tbl.column_names == mix.ROWS_COLUMNS
     assert tbl.num_rows == 2
+
+    train_tbl = pq.read_table(out_dir / "train_candidates.parquet")
+    probe_tbl = pq.read_table(out_dir / "held_out_probe.parquet")
+    probe_ids = set(json.loads((out_dir / "held_out_probe_ids.json").read_text(encoding="utf-8")))
+    assert set(train_tbl.column("sample_id").to_pylist()) == {"qti-1"}
+    assert set(probe_tbl.column("sample_id").to_pylist()) == {"qti-2"}
+    assert probe_ids == {"qti-2"}
+    assert not (set(train_tbl.column("sample_id").to_pylist()) & probe_ids)
 
     # Duplicate sample_id guard must raise loudly
     with pytest.raises(RuntimeError, match="duplicate sample_ids"):

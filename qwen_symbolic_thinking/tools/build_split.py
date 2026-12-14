@@ -65,8 +65,8 @@ def _f3(val: float | None) -> str:
 
 def audit_against_reference(records: list[dict], ref_by_id: dict[str, dict], manifest_kinds: dict[str, str],
                             timing: dict[str, tuple[int, float | None]] | None = None,
-                            probe_name: str | None = None, split_name: str = "lucia_v1_2",
-                            ref_label: str = "lucia_v1") -> tuple[dict, str]:
+                            probe_name: str | None = None, probe_ids: set[str] | None = None,
+                            split_name: str = "lucia_v1_2", ref_label: str = "lucia_v1") -> tuple[dict, str]:
     """Compare an extracted split's records against a reference split on the same pictures, by source and by depth."""
     by_src = collections.defaultdict(lambda: {
         "rows": 0, "kept": 0, "shape": 0, "said": [], "backed": [], "ref_said": [], "ref_backed": [],
@@ -78,10 +78,11 @@ def audit_against_reference(records: list[dict], ref_by_id: dict[str, dict], man
     })
     reasons = collections.Counter()
     probe_stats = {"rows": 0, "kept": 0, "museum": 0, "first": 0, "ref_museum": 0, "ref_first": 0}
+    probe_id_set = set(probe_ids or ())
 
     for rec in records:
-        is_probe = bool(probe_name and rec.get("extraction") == probe_name)
         sid = rec["sample_id"]
+        is_probe = (sid in probe_id_set) or bool(probe_name and rec.get("extraction") == probe_name)
         ref = ref_by_id.get(sid)
         kind = manifest_kinds.get(sid)
         if is_probe:
@@ -113,7 +114,7 @@ def audit_against_reference(records: list[dict], ref_by_id: dict[str, dict], man
         s["kept"] += 1
         d["kept"] += 1
         w = mix.wordings_of(rec)
-        if w.get("critique"):
+        if str(w.get("critique") or "").strip():
             d["has_critique"] += 1
         if rec.get("chars") is not None:
             d["chars"].append(rec["chars"])
@@ -136,10 +137,10 @@ def audit_against_reference(records: list[dict], ref_by_id: dict[str, dict], man
     lines = [
         f"# Split Audit: `{split_name}` vs `{ref_label}`",
         "",
-        "## By Depth",
+        "## By Depth (Non-Probe Rows Only)",
         "",
-        f"| depth | rows | kept | row shape | with critique | mean thought chars | said / backed (`{split_name}`) | said / backed (`{ref_label}`, same pictures) | pairs |",
-        "|---|---:|---:|---:|---:|---:|---|---|---:|",
+        f"| depth | rows | kept (count / rate) | row shape | accepted w/ critique (count / rate) | mean thought chars | said / backed (`{split_name}`) | said / backed (`{ref_label}`, same pictures) | pairs |",
+        "|---|---:|---|---:|---|---:|---|---|---:|",
     ]
     depth_summary = {}
     for dep in ("simple", "medium", "deep"):
@@ -153,19 +154,22 @@ def audit_against_reference(records: list[dict], ref_by_id: dict[str, dict], man
         sb = f"{_f3(_mean(d['said']))} / {_f3(_mean(d['backed']))}" if d["said"] else "-"
         sb_ref = f"{_f3(_mean(d['ref_said']))} / {_f3(_mean(d['ref_backed']))}" if d["said"] else "-"
         lines.append(
-            f"| {dep} | {d['rows']:,} | {kept_rate:.3f} | {shape_rate:.4f} | {crit_rate:.3f} | "
+            f"| {dep} | {d['rows']:,} | {d['kept']:,} ({kept_rate:.3f}) | {shape_rate:.4f} | "
+            f"{d['has_critique']:,} ({crit_rate:.3f}) | "
             f"{'-' if mean_chars is None else f'{mean_chars:.0f}'} | {sb} | {sb_ref} | {len(d['said']):,} |"
         )
         depth_summary[dep] = {
             "rows": d["rows"], "kept": d["kept"], "kept_rate": round(kept_rate, 4),
-            "row_shape_rate": round(shape_rate, 5), "critique_rate": round(crit_rate, 4),
+            "row_shape_rate": round(shape_rate, 5),
+            "accepted_with_critique": d["has_critique"],
+            "critique_rate": round(crit_rate, 4),
             "said": _mean(d["said"]), "backed": _mean(d["backed"]),
             "ref_said": _mean(d["ref_said"]), "ref_backed": _mean(d["ref_backed"]), "pairs": len(d["said"]),
         }
 
     lines += [
         "",
-        "## By Source",
+        "## By Source (Non-Probe Rows Only)",
         "",
         f"| source | rows | kept | row shape | said / backed (`{split_name}`) | said / backed (`{ref_label}`, same pictures) | pairs | museum first term (`{split_name}` / `{ref_label}`) |",
         "|---|---:|---:|---:|---|---|---:|---|",
@@ -195,10 +199,19 @@ def audit_against_reference(records: list[dict], ref_by_id: dict[str, dict], man
         f"{tot['first']}/{tot['museum']} ({tot['first'] / max(tot['museum'], 1):.3f}) / "
         f"{tot['ref_first']}/{tot['ref_museum']} ({tot['ref_first'] / max(tot['ref_museum'], 1):.3f}) |"
     )
-    if probe_stats["rows"]:
+    deep_info = depth_summary.get("deep")
+    if deep_info:
         lines += [
             "",
-            f"- **Held-out probe (`{probe_name}`)**: {probe_stats['rows']:,} rows, {probe_stats['kept']:,} kept, "
+            f"- **Measured accepted long-look rows with critique (`deep`)**: "
+            f"**{deep_info['accepted_with_critique']:,}** / {deep_info['rows']:,} planned "
+            f"({deep_info['accepted_with_critique'] / max(deep_info['rows'], 1):.1%} of planned; "
+            f"{deep_info['critique_rate']:.1%} of {deep_info['kept']:,} kept deep rows).",
+        ]
+    if probe_stats["rows"]:
+        lines += [
+            f"- **Held-out probe (`{probe_name or 'split=probe'}`) — excluded from `train_candidates.parquet`**: "
+            f"{probe_stats['rows']:,} rows, {probe_stats['kept']:,} kept, "
             f"museum first term {probe_stats['first']}/{probe_stats['museum']} "
             f"(vs `{ref_label}` {probe_stats['ref_first']}/{probe_stats['ref_museum']}).",
         ]
@@ -225,6 +238,8 @@ def audit_against_reference(records: list[dict], ref_by_id: dict[str, dict], man
         "non_probe_rows": tot["rows"],
         "non_probe_kept": tot["kept"],
         "non_probe_kept_rate": round(tot["kept"] / max(tot["rows"], 1), 4),
+        "accepted_long_with_critique": deep_info["accepted_with_critique"] if deep_info else 0,
+        "planned_long_rows": deep_info["rows"] if deep_info else 0,
         "rejections": dict(reasons),
         "by_depth": depth_summary,
         "by_source": source_summary,
@@ -313,16 +328,45 @@ def run(parts: list[str], split_name: str = "lucia_v1_2", out_repo: str = store.
             ref_by_id = {r["sample_id"]: r for r in pq.read_table(ref_local, columns=cols).to_pylist()}
 
     manifest_kinds: dict[str, str] = {}
+    manifest_probe_ids: set[str] = set()
     if manifest:
         for mrow in load_manifest(manifest):
+            if mrow.get("split") == "probe":
+                manifest_probe_ids.add(mrow["sample_id"])
             cls = (mrow.get("labels") or {}).get("genre") or ((mrow.get("spec") or {}).get("form") or {}).get("classification") or ""
             kind = medium.kind_of_class(cls)
             if kind:
                 manifest_kinds[mrow["sample_id"]] = kind
 
+    probe_records = [
+        r for r in records
+        if (r["sample_id"] in manifest_probe_ids) or bool(probe_name and r.get("extraction") == probe_name)
+    ]
+    probe_id_set = {r["sample_id"] for r in probe_records} | manifest_probe_ids
+    train_candidate_records = [
+        r for r in records
+        if (r["sample_id"] not in probe_id_set) and (r.get("rejected") is None)
+    ]
+    train_ids = {r["sample_id"] for r in train_candidate_records}
+    if train_ids & probe_id_set:
+        raise RuntimeError(f"held-out probe leak detected into train_candidates ({len(train_ids & probe_id_set)} ids)")
+
+    train_parquet_local = os.path.join(out_dir, "train_candidates.parquet")
+    pq.write_table(mix.rows_table(train_candidate_records), train_parquet_local, compression="zstd")
+    probe_parquet_local = os.path.join(out_dir, "held_out_probe.parquet")
+    pq.write_table(mix.rows_table(probe_records), probe_parquet_local, compression="zstd")
+    probe_ids_local = os.path.join(out_dir, "held_out_probe_ids.json")
+    with open(probe_ids_local, "w", encoding="utf-8", newline="\n") as fh:
+        json.dump(sorted(probe_id_set), fh, indent=2)
+    print(
+        f"separated views: train_candidates={len(train_candidate_records):,} (0 probe ids) | "
+        f"held_out_probe={len(probe_records):,} ({len(probe_id_set):,} ids)",
+        flush=True,
+    )
+
     metrics, md = audit_against_reference(
         records, ref_by_id, manifest_kinds, timing=timing, probe_name=probe_name,
-        split_name=split_name, ref_label=ref_label,
+        probe_ids=probe_id_set, split_name=split_name, ref_label=ref_label,
     )
     print("\n" + md, flush=True)
 
@@ -334,6 +378,9 @@ def run(parts: list[str], split_name: str = "lucia_v1_2", out_repo: str = store.
         json.dump(metrics, fh, indent=2)
 
     rel_parquet = f"rows/{split_name}/extracted_rows.parquet"
+    rel_train_parquet = f"rows/{split_name}/train_candidates.parquet"
+    rel_probe_parquet = f"rows/{split_name}/held_out_probe.parquet"
+    rel_probe_ids = f"rows/{split_name}/held_out_probe_ids.json"
     rel_md = f"rows/{split_name}/audit_vs_{ref_label}.md"
     rel_json = f"rows/{split_name}/audit_vs_{ref_label}.json"
 
@@ -341,17 +388,24 @@ def run(parts: list[str], split_name: str = "lucia_v1_2", out_repo: str = store.
         "split_name": split_name,
         "parts": list(parts),
         "rows": table.num_rows,
+        "train_candidate_rows": len(train_candidate_records),
+        "held_out_probe_rows": len(probe_records),
+        "accepted_long_with_critique": metrics["accepted_long_with_critique"],
+        "planned_long_rows": metrics["planned_long_rows"],
         "columns": len(table.column_names),
         "non_probe_kept_rate": metrics["non_probe_kept_rate"],
         "by_depth": metrics["by_depth"],
         "timing": metrics["timing"],
-        "files": [rel_parquet, rel_md, rel_json],
+        "files": [rel_parquet, rel_train_parquet, rel_probe_parquet, rel_probe_ids, rel_md, rel_json],
     }
 
     if ship:
         api = HfApi(token=token())
         ops = [
             CommitOperationAdd(rel_parquet, parquet_local),
+            CommitOperationAdd(rel_train_parquet, train_parquet_local),
+            CommitOperationAdd(rel_probe_parquet, probe_parquet_local),
+            CommitOperationAdd(rel_probe_ids, probe_ids_local),
             CommitOperationAdd(rel_md, md_local),
             CommitOperationAdd(rel_json, json_local),
         ]
@@ -374,7 +428,11 @@ def run(parts: list[str], split_name: str = "lucia_v1_2", out_repo: str = store.
                 out_repo,
                 repo_type="dataset",
                 operations=ops,
-                commit_message=f"rows/{split_name}: add {table.num_rows:,} extracted rows ({len(parts)} parts) and audit vs {ref_label}",
+                commit_message=(
+                    f"rows/{split_name}: add {table.num_rows:,} catalog rows "
+                    f"({len(train_candidate_records):,} train_candidates, {len(probe_records):,} held_out_probe, "
+                    f"{metrics['accepted_long_with_critique']:,} accepted long critiques) and audit vs {ref_label}"
+                ),
             ),
             f"publish split {split_name}",
         )
