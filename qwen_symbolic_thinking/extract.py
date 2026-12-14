@@ -102,10 +102,18 @@ def with_helpers(ask: str, lines: dict) -> str:
     return ask + "".join(f"\n{HELPERS[k]}: {lines[k]}" for k in HELPERS if k in lines)
 
 
-def ask_for(row: dict, helpers: tuple | None = None, ask_suffix: str | None = None) -> str:
+def row_depth(row: dict, depth_field: str = "depth_plan") -> str:
+    """The chain depth ('simple', 'medium', 'deep') for a manifest row, read from depth_field (falling back to depth_plan)."""
+    raw = row.get(depth_field) if depth_field else None
+    if not raw:
+        raw = row.get("depth_plan")
+    return DEPTHS.get(raw, "medium")
+
+
+def ask_for(row: dict, helpers: tuple | None = None, ask_suffix: str | None = None, depth_field: str = "depth_plan") -> str:
     """The ask one manifest row is given: the trained ask at the row's planned depth, then ask_suffix as written (a leading space
     continues the ask's line, a newline starts a line of its own), then the helper lines when helpers are asked for."""
-    ask = prompts.full(DEPTHS.get(row.get("depth_plan"), "medium")) + (ask_suffix or "")
+    ask = prompts.full(row_depth(row, depth_field)) + (ask_suffix or "")
     return with_helpers(ask, helper_lines(row, helpers)) if helpers else ask
 
 
@@ -584,7 +592,8 @@ def run(manifest: str, out_repo: str = "AbstractPhil/qwen-thinking-images", mode
         chunk: int = 512, max_side: int = MAX_SIDE, out_dir: str = "/content/extract", repo_type: str = "dataset",
         do_ship: bool = True, tag: str = "pilot", system: str | None = None, trust_remote_code: bool = False,
         revision: str | None = None, image_settings: dict | None = None, helpers: tuple | None = None,
-        adapter_scale: float = 1.0, wordings: str | None = None, ask_suffix: str | None = None) -> dict:
+        adapter_scale: float = 1.0, wordings: str | None = None, ask_suffix: str | None = None,
+        depth_field: str = "depth_plan", sort_by_depth: bool = False) -> dict:
     """Extract whole rows for the manifest's pictures (those of one split, of some sources or all but some); the next chunk's
     pictures are fetched while the current chunk generates (bounded to max_side); a batch that runs out of memory is retried
     in halves; ship extractions/<stamp>_<tag>/ (rows.jsonl, missing.jsonl, summary.json) to the dataset repo.
@@ -595,12 +604,15 @@ def run(manifest: str, out_repo: str = "AbstractPhil/qwen-thinking-images", mode
     0 = the base); recorded in the summary. wordings: the convention a whole row's wordings are read by (chain.wordings_whole:
     None = version 1's count; "v1.1" for a model taught the version 1.1 rows, whose medium rows carry a caption, a prompt and
     tags); recorded in the summary. ask_suffix: text added after the trained ask for every picture, as written (ask_for: before
-    any helper lines); recorded in the summary and on each row. A run with one reads the model off its trained ask."""
+    any helper lines); recorded in the summary and on each row. A run with one reads the model off its trained ask.
+    depth_field: manifest key holding the depth plan ('depth_plan' by default; 'depth_plan_v1' restores the original long-look
+    rows with critiques). sort_by_depth: when True, group each chunk's rows by depth (simple -> medium -> deep) before batching
+    so short rows do not pad alongside long rows."""
     if wordings is not None and wordings not in chain.CONVENTIONS:
         raise ValueError(f"unknown wordings convention {wordings!r}: one of {sorted(chain.CONVENTIONS)}")
     from concurrent.futures import ThreadPoolExecutor
     import torch
-    from huggingface_hub import HfApi
+    from . import hub
     stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + f"_{tag}"
     out_dir = os.path.join(out_dir, stamp)
     os.makedirs(out_dir, exist_ok=True)
@@ -614,7 +626,9 @@ def run(manifest: str, out_repo: str = "AbstractPhil/qwen-thinking-images", mode
                 raise ValueError(f"unknown helper {kind!r}: one of {sorted(HELPERS)}")
     print(f"extract {stamp}: {len(rows)} pictures from {len({r['source'] for r in rows})} sources; {model_id}"
           + (f" + {adapter}/{adapter_subfolder or ''}" if adapter else "") + (f"; system prompt {system!r}" if system_text else "")
-          + (f"; helper lines {list(helpers)}" if helpers else "") + (f"; ask suffix {ask_suffix!r}" if ask_suffix else ""),
+          + (f"; helper lines {list(helpers)}" if helpers else "") + (f"; ask suffix {ask_suffix!r}" if ask_suffix else "")
+          + (f"; depth_field={depth_field}" if depth_field != "depth_plan" else "")
+          + ("; sort_by_depth=True" if sort_by_depth else ""),
           flush=True)
     processor, model = load_model(model_id, False, adapter, adapter_subfolder, trust_remote_code, revision, image_settings,
                                   adapter_scale)
@@ -626,6 +640,7 @@ def run(manifest: str, out_repo: str = "AbstractPhil/qwen-thinking-images", mode
     img_dir = os.path.join(os.path.dirname(out_dir), "images")
     chunks = [rows[c0:c0 + chunk] for c0 in range(0, len(rows), chunk)]
     prefetch = ThreadPoolExecutor(1)
+    depth_rank = {"simple": 0, "medium": 1, "deep": 2}
 
     def fetch(group):
         fails = {}
@@ -633,7 +648,7 @@ def run(manifest: str, out_repo: str = "AbstractPhil/qwen-thinking-images", mode
         return ims, fails
 
     def ask_of(r):
-        return ask_for(r, helpers, ask_suffix)
+        return ask_for(r, helpers, ask_suffix, depth_field)
 
     def gen(part, pictures):
         head = [{"role": "system", "content": system_text}] if system_text else []
@@ -668,13 +683,15 @@ def run(manifest: str, out_repo: str = "AbstractPhil/qwen-thinking-images", mode
                         missing_by_source[r["source"]] += 1
         n_missing += sum(1 for r in group if r["sample_id"] not in pictures)
         group = [r for r in group if r["sample_id"] in pictures]
+        if sort_by_depth:
+            group.sort(key=lambda r: depth_rank.get(row_depth(r, depth_field), 1))
         for b0 in range(0, len(group), batch):
             part = group[b0:b0 + batch]
             texts, lengths = gen(part, pictures)
             n_tok += sum(lengths)
             with open(results_path, "a", encoding="utf-8") as fh:
                 for r, text in zip(part, texts):
-                    depth = DEPTHS.get(r.get("depth_plan"), "medium")
+                    depth = row_depth(r, depth_field)
                     hint = hint_of(r)
                     parsed = chain.parse(text)
                     scores = chain.score(parsed, {"depth": depth, "spec": {}, "thoughts": [], "hint": hint}, wordings)
@@ -714,6 +731,7 @@ def run(manifest: str, out_repo: str = "AbstractPhil/qwen-thinking-images", mode
                "manifest": manifest, "split": split, "sources": list(sources) if sources else None, "exclude": list(exclude) if exclude else None,
                "batch": batch, "chunk": chunk, "max_side": max_side, "max_new_tokens": max_new_tokens, "floors": {"min_backed": min_backed, "min_said": min_said},
                "helpers": list(helpers) if helpers else None, "wordings": wordings or "v1", "ask_suffix": ask_suffix,
+               "depth_field": depth_field, "sort_by_depth": sort_by_depth,
                "rows": len(rows), "pictures_missing": n_missing, "pictures_missing_by_source": dict(missing_by_source), "oom": dict(oom),
                "kept": counts["kept"], "rejected": dict(reasons),
                "s_per_row": round((time.time() - t0) / max(n_done, 1), 3), "tok_per_s": round(n_tok / max(time.time() - t0, 1e-9), 1),
@@ -726,16 +744,16 @@ def run(manifest: str, out_repo: str = "AbstractPhil/qwen-thinking-images", mode
     gc.collect()
     torch.cuda.empty_cache()
     if do_ship:
-        api = HfApi(token=token())
-        for attempt in range(4):
-            try:
-                api.upload_folder(folder_path=out_dir, path_in_repo=f"extractions/{stamp}", repo_id=out_repo, repo_type=repo_type,
-                                  commit_message=f"extraction {stamp}: {counts['kept']} rows kept of {n_done}")
-                print("  shipped:", f"{out_repo}/extractions/{stamp}", flush=True)
-                break
-            except Exception as e:
-                print(f"  ship failed ({type(e).__name__}); retry", flush=True)
-                time.sleep(15 * (attempt + 1))
+        commit_url = hub.ship(
+            out_dir,
+            f"extractions/{stamp}",
+            f"extraction {stamp}: {counts['kept']} rows kept of {n_done}",
+            repo=out_repo,
+            repo_type=repo_type,
+        )
+        if commit_url is None:
+            raise RuntimeError(f"failed to ship extraction {stamp} to {out_repo}; local rows remain in {out_dir}")
+        print("  shipped:", f"{out_repo}/extractions/{stamp}", flush=True)
     summary["path_in_repo"] = f"extractions/{stamp}"
     return summary
 
