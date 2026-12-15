@@ -385,3 +385,21 @@ def test_depth_estimator_mixed_aspect_bucketing():
         assert float(d01.min()) >= 0.0 and float(d01.max()) <= 1.0
         assert np.allclose(np.linalg.norm(nrm, axis=-1), 1.0, atol=1e-4)
 
+
+def test_queue_resumes_checkpointed_tool_spec():
+    """queue.resumes() must re-enter a cut tool shard whose marker says 'started'."""
+    from qwen_symbolic_thinking.queue import resumes
+
+    resumable_tool = {
+        "name": "CG12_train_00",
+        "kind": "tool",
+        "tool": {"module": "coco_gap_dual_extract", "args": {"resume_from_hub": True, "checkpoint_every": 1024}},
+    }
+    plain_tool = {"name": "BuildCocoGapSplit_v1_2", "kind": "tool", "tool": {"module": "coco_gap_build_split", "args": {}}}
+
+    assert resumes(resumable_tool, "repo", read=lambda p, r: {"status": "started"}) is True
+    assert resumes(resumable_tool, "repo", read=lambda p, r: {"status": "done"}) is False
+    assert resumes(resumable_tool, "repo", read=lambda p, r: {"status": "failed"}) is False
+    assert resumes(plain_tool, "repo", read=lambda p, r: {"status": "started"}) is False
+
+

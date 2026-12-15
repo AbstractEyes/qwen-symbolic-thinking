@@ -17,8 +17,9 @@ under "after": extract specs and tool specs (such as the read of how far the ada
 its screen ends, each reading the adapter it trained (the project repo, <path_in_repo>/final) with the trained model, so a card can
 train, screen and take the held-out reads unattended. Each run
 leaves runs/done/<name>.json on the Hub (started, then done or failed, with the summaries); a spec whose marker exists is
-skipped unless it says "retry", or unless it is a train spec with resume on whose marker still says started (its machine ended
-mid-run; it continues from its saved state, resume.py). A spec may say "waits_for": [paths in the project repo]; until they all exist it waits, unmarked,
+skipped unless it says "retry", or unless it is a resumable train spec ("train": {"resume": true}) or checkpointed tool
+spec ("tool": {"args": {"resume_from_hub": true, "checkpoint_every": N}}) whose marker still says started (its machine ended
+mid-run; it continues from its saved state, resume.py or Hub chunk checkpoints). A spec may say "waits_for": [paths in the project repo]; until they all exist it waits, unmarked,
 and the lane runs nothing past it (two lanes can share one build this way). When the queue is empty the lane waits for new specs,
 polling every minute, and leaves after idle_minutes without any.
 
@@ -278,11 +279,21 @@ def transformers_fits(spec: dict, installed: str | None = None) -> bool:
 
 
 def resumes(spec: dict, repo: str, read=None) -> bool:
-    """Whether a train spec with resume on ("train": {"resume": true}) runs again although it has a marker: its marker still
-    says started, so the machine that ran it ended mid-run, and the run continues from its saved state (resume.py). A run
-    still going on another machine has the same marker, so a lane's queue runs on one machine at a time. read: the marker
-    reader (queue._fresh, looked up at the call)."""
-    if spec.get("kind") != "train" or not (spec.get("train") or {}).get("resume"):
+    """Whether a train spec with resume on ("train": {"resume": true}) or a resumable tool spec
+    ("tool": {"args": {"resume_from_hub": true, "checkpoint_every": N}}) runs again although it
+    has a marker: its marker still says started, so the machine that ran it ended mid-run, and
+    the run continues from its saved state (resume.py or Hub chunk checkpoints). A run still
+    going on another machine has the same marker, so a lane's queue runs on one machine at a
+    time. read: the marker reader (queue._fresh, looked up at the call)."""
+    kind = spec.get("kind")
+    if kind == "train":
+        can_resume = bool((spec.get("train") or {}).get("resume"))
+    elif kind == "tool":
+        t_args = (spec.get("tool") or {}).get("args") or {}
+        can_resume = bool(t_args.get("resume_from_hub") and t_args.get("checkpoint_every"))
+    else:
+        can_resume = False
+    if not can_resume:
         return False
     marker = (read or _fresh)(f"runs/done/{spec['name']}.json", repo)
     return isinstance(marker, dict) and marker.get("status") == "started"
