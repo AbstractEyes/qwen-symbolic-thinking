@@ -197,11 +197,17 @@ def fetch_coco_images_batch(
 # Prompt builders & unmerged dual-pass model loader
 # ---------------------------------------------------------------------------
 
-def build_pass1_prompt(ms: dict[str, Any]) -> str:
-    """Build Pass-1 Plain Qwen3.5-9B prompt with light COCO object-count grounding."""
+def build_pass1_prompt(ms: dict[str, Any], *, include_object_counts: bool = True) -> str:
+    """Build Pass-1 Plain Qwen3.5-9B prompt with optional crowd-safe COCO object counts."""
+    if not include_object_counts:
+        return PASS1_PROMPT_TEMPLATE
     counts = ms.get("category_counts") or {}
+    crowd = set(ms.get("crowd_categories") or ())
     if counts:
-        c_str = ", ".join(f"{n} {k}" for k, n in list(counts.items())[:12])
+        c_str = ", ".join(
+            (f"many {k}" if k in crowd else f"{n} {k}")
+            for k, n in list(counts.items())[:12]
+        )
         return f"{PASS1_PROMPT_TEMPLATE}\nVerified objects present: {c_str}."
     return PASS1_PROMPT_TEMPLATE
 
@@ -212,13 +218,18 @@ def build_pass2_prompt(
     ms: dict[str, Any],
     *,
     include_human_captions: bool = True,
-    include_geometry_helper: bool = True,
+    include_geometry_helper: bool = False,
 ) -> tuple[str, dict[str, str]]:
-    """Build Pass-2 Lucia 9B v1.2 prompt combining trained ask + structured factual helpers."""
+    """Build Pass-2 Lucia 9B v1.2 prompt combining trained ask + structured factual helpers.
+
+    Never forwards Pass-1 `<error ...>` strings into Lucia's prompt. Defaults to
+    include_geometry_helper=False (keeping full multi_structural geometry on the row).
+    """
     ask = prompts.full(depth)
     helpers: dict[str, str] = {}
-    if pass1_text and pass1_text.strip():
-        helpers["visual_notes"] = pass1_text.strip()
+    p1_clean = (pass1_text or "").strip()
+    if p1_clean and not p1_clean.startswith("<error "):
+        helpers["visual_notes"] = p1_clean
         ask += f"\nHelper visual notes: {helpers['visual_notes']}"
     if include_human_captions and ms.get("human_captions"):
         hc = " ".join(c.strip() for c in ms["human_captions"] if c.strip())
@@ -274,6 +285,84 @@ def load_dual_pass_vlm(
 
 
 # ---------------------------------------------------------------------------
+# Incremental Hub chunk checkpointing & resume helpers
+# ---------------------------------------------------------------------------
+
+def _load_resumed_hub_chunks(
+    out_repo: str,
+    repo_type: str,
+    repo_folder: str,
+    local_chunks_dir: str,
+) -> tuple[set[int], list[str], int]:
+    """Download any already-shipped chunk_NNNN.jsonl files for repo_folder from Hub."""
+    from huggingface_hub import HfApi, hf_hub_download
+
+    tok = hub.token()
+    if not tok:
+        return set(), [], 0
+    prefix = f"{repo_folder.strip('/')}/chunks/"
+    try:
+        files = sorted(
+            f for f in hub.with_retries(
+                lambda: HfApi(token=tok).list_repo_files(out_repo, repo_type=repo_type),
+                f"list {prefix}",
+            )
+            if f.startswith(prefix) and f.endswith(".jsonl")
+        )
+    except Exception:
+        return set(), [], 0
+    if not files:
+        return set(), [], 0
+
+    os.makedirs(local_chunks_dir, exist_ok=True)
+    done_ids: set[int] = set()
+    local_files: list[str] = []
+    for rf in files:
+        lp = hub.with_retries(
+            lambda rf=rf: hf_hub_download(out_repo, rf, repo_type=repo_type, token=tok),
+            f"download {rf}",
+        )
+        dst = os.path.join(local_chunks_dir, os.path.basename(rf))
+        with open(lp, encoding="utf-8") as src_f, open(dst, "w", encoding="utf-8") as dst_f:
+            for line in src_f:
+                line_s = line.strip()
+                if not line_s:
+                    continue
+                r = json.loads(line_s)
+                done_ids.add(int(r["image_id"]))
+                dst_f.write(line_s + "\n")
+        local_files.append(dst)
+    return done_ids, local_files, len(files)
+
+
+def _upload_chunk_checkpoint(
+    local_chunk_path: str,
+    repo_folder: str,
+    out_repo: str,
+    repo_type: str,
+) -> None:
+    """Ship a completed checkpoint chunk immediately so a cut Colab session never loses a shard."""
+    from huggingface_hub import HfApi
+
+    tok = hub.token()
+    if not tok:
+        return
+    fname = os.path.basename(local_chunk_path)
+    remote = f"{repo_folder.strip('/')}/chunks/{fname}"
+    hub.with_retries(
+        lambda: HfApi(token=tok).upload_file(
+            path_or_fileobj=local_chunk_path,
+            path_in_repo=remote,
+            repo_id=out_repo,
+            repo_type=repo_type,
+            commit_message=f"checkpoint {remote}",
+        ),
+        f"upload {remote}",
+    )
+    print(f"  [checkpoint shipped] {out_repo}/{remote}", flush=True)
+
+
+# ---------------------------------------------------------------------------
 # Main queue-compatible entrypoint: run(..., tag=..., repo=...)
 # ---------------------------------------------------------------------------
 
@@ -285,6 +374,8 @@ def run(
     offset: int = 0,
     limit: Optional[int] = None,
     include_covered: bool = False,
+    photo_only: bool = False,
+    include_geometry_helper: bool = False,
     manifest: str = DEFAULT_MANIFEST,
     ann_dir: str = "/content/coco_ann",
     local_img_dir: Optional[str] = None,
@@ -297,6 +388,8 @@ def run(
     batch: int = 24,
     depth_batch: int = 32,
     chunk: int = 512,
+    checkpoint_every: int = 1024,
+    resume_from_hub: bool = True,
     max_side: int = MAX_SIDE,
     pass1_max_new_tokens: int = 320,
     pass2_max_new_tokens: int = 896,
@@ -310,6 +403,8 @@ def run(
     """Run dual-pass COCO gap extraction + multi-structural geometry + full GT comparator.
 
     Compatible with qwen_symbolic_thinking.queue `kind="tool"` dispatch.
+    Ships incremental checkpoints every `checkpoint_every` rows (default 1,024) under a
+    deterministic Hub folder and resumes cleanly if a Colab session disconnects mid-shard.
     """
     import torch
 
@@ -327,24 +422,43 @@ def run(
         limit=limit,
     )
 
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S") + f"_{tag}"
-    run_dir = os.path.join(out_dir, stamp)
-    os.makedirs(run_dir, exist_ok=True)
+    include_p1_counts = not photo_only
+    include_p2_captions = not photo_only
+    include_p2_geom = (not photo_only) and include_geometry_helper
+    if photo_only:
+        grounding_mode = "photo_only (zero COCO labels, counts, or human captions given to either writer)"
+    else:
+        grounding_mode = (
+            "helped (COCO object counts given to Pass 1; 5 COCO human captions + Pass 1 notes given to Pass 2; "
+            "geometry stored in row only — HARD scores reflect assisted captioning, not blind photo-only reading)"
+        )
+
+    base_prefix = "extractions/coco_gap_dual_v1_2_blind" if photo_only else "extractions/coco_gap_dual_v1_2"
+    repo_folder = f"{base_prefix}/{tag}"
+    run_dir = os.path.join(out_dir, tag)
+    chunks_dir = os.path.join(run_dir, "chunks")
+    os.makedirs(chunks_dir, exist_ok=True)
     img_cache = os.path.join(out_dir, "coco_image_cache")
     rows_path = os.path.join(run_dir, "rows.jsonl")
     missing_path = os.path.join(run_dir, "missing.jsonl")
 
+    resumed_ids: set[int] = set()
+    resumed_files: list[str] = []
+    next_ckpt_idx = 0
+    if do_ship and resume_from_hub:
+        resumed_ids, resumed_files, next_ckpt_idx = _load_resumed_hub_chunks(
+            out_repo, repo_type, repo_folder, chunks_dir
+        )
+
+    remaining_ids = [iid for iid in selected_ids if iid not in resumed_ids]
+
     print(
-        f"coco_gap_dual_extract {stamp}: split={coco_split} shard={shard_idx}/{num_shards} "
-        f"selected={len(selected_ids):,} (covered_skipped={len(covered):,}, include_covered={include_covered}) | "
-        f"depth_mode={depth_mode} | tokens=({pass1_max_new_tokens}, {pass2_max_new_tokens}) | batch={batch}",
+        f"coco_gap_dual_extract {tag}: split={coco_split} shard={shard_idx}/{num_shards} "
+        f"selected={len(selected_ids):,} resumed={len(resumed_ids):,} remaining={len(remaining_ids):,} | "
+        f"photo_only={photo_only} | depth_mode={depth_mode} | tokens=({pass1_max_new_tokens}, {pass2_max_new_tokens}) | "
+        f"batch={batch} | checkpoint_every={checkpoint_every}",
         flush=True,
     )
-
-    depth_est = DepthNormalEstimator(depth_model_id) if depth_model_id else None
-    processor, model = load_dual_pass_vlm(model_id=model_id, adapter=adapter, adapter_subfolder=adapter_subfolder)
-    gen_model = model.get_base_model() if hasattr(model, "get_base_model") else model
-    mark = family.marker(gen_model)
 
     oom = collections.Counter()
     reasons = collections.Counter()
@@ -356,98 +470,156 @@ def run(
     t0 = time.time()
     all_rows_for_audit: list[dict[str, Any]] = []
 
-    def _gen_safe(convs: list, pics: list, max_toks: int, disable_adapter: bool):
-        try:
-            if disable_adapter:
-                with model.disable_adapter():
-                    return generate(processor, gen_model, convs, pics, max_toks, False, None)
-            return generate(processor, gen_model, convs, pics, max_toks, False, None)
-        except Exception as e:
-            is_oom = type(e).__name__ == "OutOfMemoryError" or "out of memory" in str(e).lower()
-            gc.collect()
-            torch.cuda.empty_cache()
-            if is_oom and len(convs) > 1:
-                oom["splits"] += 1
-                h = len(convs) // 2
-                a = _gen_safe(convs[:h], pics[:h], max_toks, disable_adapter)
-                b = _gen_safe(convs[h:], pics[h:], max_toks, disable_adapter)
-                return a[0] + b[0], a[1] + b[1]
-            oom["rows_failed" if is_oom else "errors"] += len(convs)
-            return [f"<error {type(e).__name__}: {str(e)[:200]}>"] * len(convs), [0] * len(convs)
+    # Rehydrate counts & audit rows from resumed chunks so final summary/audit covers 100% of the shard
+    for lf in resumed_files:
+        with open(lf, encoding="utf-8") as fh:
+            for line in fh:
+                line_s = line.strip()
+                if not line_s:
+                    continue
+                r = json.loads(line_s)
+                done_n += 1
+                if r.get("rejected") is None:
+                    kept_n += 1
+                else:
+                    reasons[r["rejected"]] += 1
+                if r.get("gt_comparison"):
+                    all_rows_for_audit.append({"gt_comparison": r["gt_comparison"]})
 
-    id_chunks = [selected_ids[i : i + chunk] for i in range(0, len(selected_ids), chunk)]
-    prefetch = ThreadPoolExecutor(1)
+    new_done_n = 0
+    if remaining_ids:
+        depth_est = DepthNormalEstimator(depth_model_id) if depth_model_id else None
+        processor, model = load_dual_pass_vlm(model_id=model_id, adapter=adapter, adapter_subfolder=adapter_subfolder)
+        gen_model = model.get_base_model() if hasattr(model, "get_base_model") else model
+        mark = family.marker(gen_model)
 
-    def _fetch_chunk(ids: list[int]):
-        return fetch_coco_images_batch(
-            [records[i] for i in ids],
-            local_img_dir=local_img_dir,
-            cache_dir=img_cache,
-            max_side=max_side,
-        )
+        def _gen_safe(convs: list, pics: list, max_toks: int, disable_adapter: bool):
+            try:
+                if disable_adapter:
+                    with model.disable_adapter():
+                        return generate(processor, gen_model, convs, pics, max_toks, False, None)
+                return generate(processor, gen_model, convs, pics, max_toks, False, None)
+            except Exception as e:
+                is_oom = type(e).__name__ == "OutOfMemoryError" or "out of memory" in str(e).lower()
+                gc.collect()
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                if is_oom and len(convs) > 1:
+                    oom["splits"] += 1
+                    h = len(convs) // 2
+                    a = _gen_safe(convs[:h], pics[:h], max_toks, disable_adapter)
+                    b = _gen_safe(convs[h:], pics[h:], max_toks, disable_adapter)
+                    return a[0] + b[0], a[1] + b[1]
+                oom["rows_failed" if is_oom else "errors"] += len(convs)
+                return [f"<error {type(e).__name__}: {str(e)[:200]}>"] * len(convs), [0] * len(convs)
 
-    pending = prefetch.submit(_fetch_chunk, id_chunks[0]) if id_chunks else None
-    for ci, id_group in enumerate(id_chunks):
-        pics, fails = pending.result()
-        pending = prefetch.submit(_fetch_chunk, id_chunks[ci + 1]) if ci + 1 < len(id_chunks) else None
+        ckpt_buffer: list[str] = []
 
-        if fails:
-            missing_n += len(fails)
-            with open(missing_path, "a", encoding="utf-8") as fh:
-                for iid, why in fails.items():
-                    fh.write(json.dumps({"image_id": iid, "coco_split": coco_split, "why": why}) + "\n")
+        def _flush_ckpt_chunk(force: bool = False) -> None:
+            nonlocal next_ckpt_idx
+            if not ckpt_buffer or (not force and len(ckpt_buffer) < checkpoint_every):
+                return
+            cpath = os.path.join(chunks_dir, f"chunk_{next_ckpt_idx:04d}.jsonl")
+            with open(cpath, "w", encoding="utf-8") as cfh:
+                for line_str in ckpt_buffer:
+                    cfh.write(line_str + "\n")
+            resumed_files.append(cpath)
+            ckpt_buffer.clear()
+            next_ckpt_idx += 1
+            if do_ship:
+                _upload_chunk_checkpoint(cpath, repo_folder, out_repo, repo_type)
 
-        valid_ids = [iid for iid in id_group if iid in pics]
-        if not valid_ids:
-            continue
+        id_chunks = [remaining_ids[i : i + chunk] for i in range(0, len(remaining_ids), chunk)]
+        prefetch = ThreadPoolExecutor(1)
 
-        # Step A: Fast batched Depth-Anything-V2 + derived unit surface normals
-        depth_results: dict[int, tuple[Any, Any]] = {}
-        if depth_est is not None:
-            for d0 in range(0, len(valid_ids), depth_batch):
-                d_ids = valid_ids[d0 : d0 + depth_batch]
-                preds = depth_est.predict_batch([pics[i] for i in d_ids])
-                for i, dn in zip(d_ids, preds):
-                    depth_results[i] = dn
-
-        # Build complete multi-structural GT record per image
-        ms_by_id: dict[int, dict[str, Any]] = {}
-        for iid in valid_ids:
-            d01, nrm = depth_results.get(iid, (None, None))
-            ms_by_id[iid] = build_multi_structural_gt(
-                records[iid],
-                image=pics[iid],
-                depth_01=d01,
-                normals=nrm,
+        def _fetch_chunk(ids: list[int]):
+            return fetch_coco_images_batch(
+                [records[i] for i in ids],
+                local_img_dir=local_img_dir,
+                cache_dir=img_cache,
+                max_side=max_side,
             )
 
-        # Step B + C + D in GPU batches
-        for b0 in range(0, len(valid_ids), batch):
-            b_ids = valid_ids[b0 : b0 + batch]
-            b_pics = [pics[i] for i in b_ids]
+        pending = prefetch.submit(_fetch_chunk, id_chunks[0]) if id_chunks else None
+        for ci, id_group in enumerate(id_chunks):
+            pics, fails = pending.result()
+            pending = prefetch.submit(_fetch_chunk, id_chunks[ci + 1]) if ci + 1 < len(id_chunks) else None
 
-            # Pass 1: Plain Qwen3.5-9B (adapter OFF, bit-exact)
-            p1_convs = [
-                [{"role": "user", "content": family.content(build_pass1_prompt(ms_by_id[i]), pics[i], mark)}]
-                for i in b_ids
-            ]
-            p1_texts, p1_lens = _gen_safe(p1_convs, b_pics, pass1_max_new_tokens, disable_adapter=True)
-            p1_tok_total += sum(p1_lens)
+            if fails:
+                missing_n += len(fails)
+                with open(missing_path, "a", encoding="utf-8") as fh:
+                    for iid, why in fails.items():
+                        fh.write(json.dumps({"image_id": iid, "coco_split": coco_split, "why": why}) + "\n")
 
-            # Pass 2: Lucia 9B v1.2 (adapter ON, increased token budget)
-            b_depths = [pick_depth_for_image(i, depth_mode) for i in b_ids]
-            p2_asks_and_helpers = [
-                build_pass2_prompt(dp, p1_t, ms_by_id[i])
-                for i, dp, p1_t in zip(b_ids, b_depths, p1_texts)
-            ]
-            p2_convs = [
-                [{"role": "user", "content": family.content(ask, pics[i], mark)}]
-                for i, (ask, _) in zip(b_ids, p2_asks_and_helpers)
-            ]
-            p2_texts, p2_lens = _gen_safe(p2_convs, b_pics, pass2_max_new_tokens, disable_adapter=False)
-            p2_tok_total += sum(p2_lens)
+            valid_ids = [iid for iid in id_group if iid in pics]
+            if not valid_ids:
+                continue
 
-            with open(rows_path, "a", encoding="utf-8") as fh:
+            # Step A: Fast aspect-bucketed GPU Depth-Anything-V2 + derived unit surface normals
+            depth_results: dict[int, tuple[Any, Any]] = {}
+            if depth_est is not None:
+                for d0 in range(0, len(valid_ids), depth_batch):
+                    d_ids = valid_ids[d0 : d0 + depth_batch]
+                    preds = depth_est.predict_batch([pics[i] for i in d_ids])
+                    for i, dn in zip(d_ids, preds):
+                        depth_results[i] = dn
+
+            # Build complete multi-structural GT record per image (stored on every row!)
+            ms_by_id: dict[int, dict[str, Any]] = {}
+            for iid in valid_ids:
+                d01, nrm = depth_results.get(iid, (None, None))
+                ms_by_id[iid] = build_multi_structural_gt(
+                    records[iid],
+                    image=pics[iid],
+                    depth_01=d01,
+                    normals=nrm,
+                )
+
+            # Step B + C + D in GPU batches
+            for b0 in range(0, len(valid_ids), batch):
+                b_ids = valid_ids[b0 : b0 + batch]
+                b_pics = [pics[i] for i in b_ids]
+
+                # Pass 1: Plain Qwen3.5-9B (adapter OFF, bit-exact)
+                p1_convs = [
+                    [
+                        {
+                            "role": "user",
+                            "content": family.content(
+                                build_pass1_prompt(ms_by_id[i], include_object_counts=include_p1_counts),
+                                pics[i],
+                                mark,
+                            ),
+                        }
+                    ]
+                    for i in b_ids
+                ]
+                p1_texts, p1_lens = _gen_safe(p1_convs, b_pics, pass1_max_new_tokens, disable_adapter=True)
+                p1_tok_total += sum(p1_lens)
+                if new_done_n == 0 and all(t.startswith("<error ") for t in p1_texts):
+                    raise RuntimeError(f"every Pass-1 text of the first batch failed: {p1_texts[0][:300]}")
+
+                # Pass 2: Lucia 9B v1.2 (adapter ON, increased token budget)
+                b_depths = [pick_depth_for_image(i, depth_mode) for i in b_ids]
+                p2_asks_and_helpers = [
+                    build_pass2_prompt(
+                        dp,
+                        p1_t,
+                        ms_by_id[i],
+                        include_human_captions=include_p2_captions,
+                        include_geometry_helper=include_p2_geom,
+                    )
+                    for i, dp, p1_t in zip(b_ids, b_depths, p1_texts)
+                ]
+                p2_convs = [
+                    [{"role": "user", "content": family.content(ask, pics[i], mark)}]
+                    for i, (ask, _) in zip(b_ids, p2_asks_and_helpers)
+                ]
+                p2_texts, p2_lens = _gen_safe(p2_convs, b_pics, pass2_max_new_tokens, disable_adapter=False)
+                p2_tok_total += sum(p2_lens)
+                if new_done_n == 0 and all(t.startswith("<error ") for t in p2_texts):
+                    raise RuntimeError(f"every Pass-2 text of the first batch failed: {p2_texts[0][:300]}")
+
                 for iid, dp, p1_t, (_, helpers_d), p2_t in zip(b_ids, b_depths, p1_texts, p2_asks_and_helpers, p2_texts):
                     rec = records[iid]
                     ms = ms_by_id[iid]
@@ -479,6 +651,7 @@ def run(
                         "image_id": iid,
                         "group": "photo",
                         "depth": dp,
+                        "photo_only": photo_only,
                         "text": p2_t,
                         "thoughts": parsed["thoughts"],
                         "wordings": parsed["wordings"],
@@ -499,30 +672,51 @@ def run(
                             "pass2_lucia": gt_p2,
                         },
                     }
-                    fh.write(json.dumps(row_out, ensure_ascii=False) + "\n")
-                    # Keep compact audit view in memory without duplicating outlines/grids
+                    ckpt_buffer.append(json.dumps(row_out, ensure_ascii=False))
                     all_rows_for_audit.append({"gt_comparison": row_out["gt_comparison"]})
 
-            done_n += len(b_ids)
-            spent = time.time() - t0
-            eta_s = spent / max(done_n, 1) * max(0, len(selected_ids) - done_n)
-            tps = (p1_tok_total + p2_tok_total) / max(spent, 1e-9)
-            print(
-                f"  {done_n:,}/{len(selected_ids):,} rows | kept {kept_n:,} ({kept_n / max(done_n, 1):.1%}) | "
-                f"{spent / max(done_n, 1):.2f} s/row | {tps:.0f} tok/s | ETA {eta_s / 60:.1f} min",
-                flush=True,
-            )
-            if done_n == len(b_ids):
-                print("  linear attention:", fast_path_note(), flush=True)
+                done_n += len(b_ids)
+                new_done_n += len(b_ids)
+                spent = time.time() - t0
+                eta_s = spent / max(new_done_n, 1) * max(0, len(remaining_ids) - new_done_n)
+                tps = (p1_tok_total + p2_tok_total) / max(spent, 1e-9)
+                print(
+                    f"  {done_n:,}/{len(selected_ids):,} rows (session +{new_done_n:,}) | "
+                    f"kept {kept_n:,} ({kept_n / max(done_n, 1):.1%}) | "
+                    f"{spent / max(new_done_n, 1):.2f} s/row | {tps:.0f} tok/s | ETA {eta_s / 60:.1f} min",
+                    flush=True,
+                )
+                if new_done_n == len(b_ids):
+                    print("  linear attention:", fast_path_note(), flush=True)
+                _flush_ckpt_chunk(force=False)
 
-    prefetch.shutdown(wait=False)
-    del model, processor, depth_est
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        _flush_ckpt_chunk(force=True)
+        prefetch.shutdown(wait=False)
+        del model, processor, depth_est
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    # Merge all shard chunks into one canonical rows.jsonl (deduplicated by image_id)
+    seen_merge: set[int] = set()
+    with open(rows_path, "w", encoding="utf-8") as out_fh:
+        for lf in sorted(set(resumed_files)):
+            with open(lf, encoding="utf-8") as in_fh:
+                for line in in_fh:
+                    line_s = line.strip()
+                    if not line_s:
+                        continue
+                    iid = int(json.loads(line_s)["image_id"])
+                    if iid not in seen_merge:
+                        seen_merge.add(iid)
+                        out_fh.write(line_s + "\n")
 
     gt_audit = aggregate_gt_comparisons(all_rows_for_audit)
-    gt_md = format_gt_audit_markdown(gt_audit, title=f"COCO Ground-Truth Audit — {stamp}")
+    gt_md = format_gt_audit_markdown(
+        gt_audit,
+        title=f"COCO Ground-Truth Audit — {tag}",
+        grounding_mode=grounding_mode,
+    )
     with open(os.path.join(run_dir, "gt_audit.json"), "w", encoding="utf-8") as fh:
         json.dump(gt_audit, fh, indent=2)
     with open(os.path.join(run_dir, "gt_audit.md"), "w", encoding="utf-8") as fh:
@@ -532,35 +726,40 @@ def run(
     summary = {
         "package": __version__,
         "tag": tag,
-        "stamp": stamp,
         "coco_split": coco_split,
         "shard_idx": shard_idx,
         "num_shards": num_shards,
+        "photo_only": photo_only,
+        "grounding_mode": grounding_mode,
+        "include_geometry_helper": include_p2_geom,
         "model": model_id,
         "adapter": adapter,
         "depth_model": depth_model_id,
         "depth_mode": depth_mode,
         "wordings": wordings,
         "batch": batch,
+        "checkpoint_every": checkpoint_every,
         "pass1_max_new_tokens": pass1_max_new_tokens,
         "pass2_max_new_tokens": pass2_max_new_tokens,
         "rows_selected": len(selected_ids),
+        "rows_resumed": len(resumed_ids),
+        "rows_session_new": new_done_n,
         "rows_done": done_n,
         "kept": kept_n,
         "rejected": dict(reasons),
         "pictures_missing": missing_n,
         "oom": dict(oom),
         "elapsed_s": round(elapsed_s, 1),
-        "s_per_row": round(elapsed_s / max(done_n, 1), 3),
+        "s_per_row": round(elapsed_s / max(new_done_n, 1), 3) if new_done_n else 0.0,
         "pass1_tok_total": p1_tok_total,
         "pass2_tok_total": p2_tok_total,
-        "tok_per_s": round((p1_tok_total + p2_tok_total) / max(elapsed_s, 1e-9), 1),
+        "tok_per_s": round((p1_tok_total + p2_tok_total) / max(elapsed_s, 1e-9), 1) if new_done_n else 0.0,
         "gt_audit_pass2_hard": (gt_audit.get("pass2_lucia") or {}).get("hard"),
         "gt_audit_pass2_proxy": (gt_audit.get("pass2_lucia") or {}).get("proxy"),
         "gt_audit_pass2_structural": (gt_audit.get("pass2_lucia") or {}).get("structural"),
         "env": env,
         "library_notes": LIBRARY_NOTES[-20:],
-        "path_in_repo": f"extractions/coco_gap_dual_v1_2/{stamp}",
+        "path_in_repo": repo_folder,
     }
     with open(os.path.join(run_dir, "summary.json"), "w", encoding="utf-8") as fh:
         json.dump(summary, fh, indent=2)
@@ -570,12 +769,13 @@ def run(
     if do_ship:
         commit_url = hub.ship(
             run_dir,
-            summary["path_in_repo"],
-            f"COCO dual-pass GT extraction {stamp}: {kept_n}/{done_n} kept",
+            repo_folder,
+            f"COCO dual-pass GT extraction {tag}: {kept_n}/{done_n} kept (photo_only={photo_only})",
             repo=out_repo,
             repo_type=repo_type,
         )
         if commit_url is None:
-            raise RuntimeError(f"failed to ship {stamp} to {out_repo}; local rows remain in {run_dir}")
-        print(f"  shipped: {out_repo}/{summary['path_in_repo']}", flush=True)
+            raise RuntimeError(f"failed to ship {tag} to {out_repo}; local rows remain in {run_dir}")
+        print(f"  shipped: {out_repo}/{repo_folder}", flush=True)
     return summary
+

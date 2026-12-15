@@ -689,7 +689,12 @@ def aggregate_gt_comparisons(rows: Sequence[dict[str, Any]]) -> dict[str, Any]:
     }
 
 
-def format_gt_audit_markdown(agg: dict[str, Any], title: str = "COCO Ground-Truth Comparator Audit") -> str:
+def format_gt_audit_markdown(
+    agg: dict[str, Any],
+    title: str = "COCO Ground-Truth Comparator Audit",
+    *,
+    grounding_mode: str = "",
+) -> str:
     """Render a clean side-by-side Pass-1 Qwen vs Pass-2 Lucia v1.2 Markdown table."""
     p1 = agg.get("pass1_qwen") or {}
     p2 = agg.get("pass2_lucia") or {}
@@ -703,6 +708,10 @@ def format_gt_audit_markdown(agg: dict[str, Any], title: str = "COCO Ground-Trut
         f"# {title}",
         "",
         f"- **Images audited**: `{agg.get('n', 0):,}`",
+    ]
+    if grounding_mode:
+        lines.append(f"- **Writer grounding mode**: {grounding_mode}")
+    lines += [
         "",
         "## HARD Ground-Truth Metrics (Anchored to COCO-2017 GT + Depth/Normals/Keypoints)",
         "",

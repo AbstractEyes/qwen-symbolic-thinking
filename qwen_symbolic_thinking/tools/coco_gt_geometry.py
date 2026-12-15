@@ -525,35 +525,66 @@ class DepthNormalEstimator:
         except TypeError:
             self.model = AutoModelForDepthEstimation.from_pretrained(model_id, torch_dtype=dtype).to(self.device).eval()
 
-    def predict_batch(self, images: Sequence[Any], out_grid: int = MASK_GRID) -> list[tuple[np.ndarray, np.ndarray]]:
-        """Return list of (depth_01[grid, grid], normals[grid, grid, 3]) per PIL image."""
+    def predict_batch(
+        self,
+        images: Sequence[Any],
+        out_grid: int = MASK_GRID,
+        max_subbatch: int = 64,
+    ) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Return list of (depth_01[grid, grid], normals[grid, grid, 3]) per PIL image.
+
+        DPTImageProcessor preserves each image's aspect ratio (e.g. [3, 350, 518] vs
+        [3, 560, 518]), so mixed-aspect batches cannot be stacked directly. We preprocess
+        with return_tensors=None and group identical (H, W) shapes into GPU sub-batches,
+        preserving exact aspect ratios with zero distortion and full GPU batching.
+        """
         import torch
         import torch.nn.functional as F
 
         if not images:
             return []
-        inputs = self.processor(images=list(images), return_tensors="pt")
-        pixel_values = inputs["pixel_values"].to(self.device, dtype=next(self.model.parameters()).dtype)
-        with torch.no_grad():
-            pred = self.model(pixel_values=pixel_values).predicted_depth  # (B, H', W')
-            resized = F.interpolate(
-                pred.unsqueeze(1).float(),
-                size=(out_grid, out_grid),
-                mode="bilinear",
-                align_corners=False,
-            ).squeeze(1).cpu().numpy()
 
-        out: list[tuple[np.ndarray, np.ndarray]] = []
-        for arr in resized:
-            lo = float(np.percentile(arr, 1.0))
-            hi = float(np.percentile(arr, 99.0))
-            if hi - lo < 1e-6:
-                d01 = np.full_like(arr, 0.5, dtype=np.float32)
-            else:
-                d01 = np.clip((arr - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
-            normals = compute_surface_normals_from_depth(d01)
-            out.append((d01, normals))
-        return out
+        raw = self.processor(images=list(images), return_tensors=None)
+        pv_list = raw["pixel_values"]
+        if isinstance(pv_list, np.ndarray) and pv_list.ndim == 4:
+            pv_list = [pv_list[i] for i in range(pv_list.shape[0])]
+        elif hasattr(pv_list, "ndim") and pv_list.ndim == 4:
+            pv_list = [pv_list[i] for i in range(pv_list.shape[0])]
+
+        buckets: dict[tuple[int, ...], list[tuple[int, torch.Tensor]]] = defaultdict(list)
+        for idx, item in enumerate(pv_list):
+            t = item if isinstance(item, torch.Tensor) else torch.as_tensor(np.asarray(item))
+            if t.ndim == 4 and t.shape[0] == 1:
+                t = t.squeeze(0)
+            buckets[tuple(t.shape)].append((idx, t))
+
+        model_dtype = next(self.model.parameters()).dtype
+        out: list[Optional[tuple[np.ndarray, np.ndarray]]] = [None] * len(images)
+
+        with torch.no_grad():
+            for items in buckets.values():
+                for start in range(0, len(items), max_subbatch):
+                    sub = items[start : start + max_subbatch]
+                    batch_pv = torch.stack([t for _, t in sub], dim=0).to(self.device, dtype=model_dtype)
+                    pred = self.model(pixel_values=batch_pv).predicted_depth  # (B, H', W')
+                    if pred.ndim == 2:
+                        pred = pred.unsqueeze(0)
+                    resized = F.interpolate(
+                        pred.unsqueeze(1).float(),
+                        size=(out_grid, out_grid),
+                        mode="bilinear",
+                        align_corners=False,
+                    ).squeeze(1).cpu().numpy()
+                    for (orig_idx, _), arr in zip(sub, resized):
+                        lo = float(np.percentile(arr, 1.0))
+                        hi = float(np.percentile(arr, 99.0))
+                        if hi - lo < 1e-6:
+                            d01 = np.full_like(arr, 0.5, dtype=np.float32)
+                        else:
+                            d01 = np.clip((arr - lo) / (hi - lo), 0.0, 1.0).astype(np.float32)
+                        out[orig_idx] = (d01, compute_surface_normals_from_depth(d01))
+
+        return out  # type: ignore[return-value]
 
 
 # ---------------------------------------------------------------------------
@@ -808,6 +839,12 @@ def build_multi_structural_gt(
             seen_rel.add(key)
             relations.append({"subject": a_id, "predicate": pred, "object": b_id})
 
+    CONTAINER_CLASSES = frozenset({
+        "bowl", "cup", "vase", "sink", "car", "bus", "truck", "boat", "train",
+        "airplane", "refrigerator", "oven", "microwave", "suitcase", "backpack",
+        "handbag", "bed", "couch", "dining table",
+    })
+
     for i, j in pairs:
         if len(relations) >= max_relations:
             break
@@ -815,7 +852,7 @@ def build_multi_structural_gt(
         bi, bj = ei["bbox_xyxy_norm"], ej["bbox_xyxy_norm"]
         cxi, cyi = ei["centroid_xy"]
         cxj, cyj = ej["centroid_xy"]
-        if _box_contains(bj, bi):
+        if ej["label"] in CONTAINER_CLASSES and ei["label"] != ej["label"] and _box_contains(bj, bi):
             _emit_rel(ei["entity_id"], "inside", ej["entity_id"])
             continue
         dx = cxi - cxj
@@ -908,6 +945,7 @@ def build_multi_structural_gt(
     )
     comp = _image_composition_stats(image, entities)
     comp["fg_coverage_frac"] = round(float(union_fg.mean()), 4)
+    crowd_cats = sorted({str(it["label"]) for it in raw_insts if int(it.get("iscrowd") or 0) > 0})
 
     return {
         "image_id": int(coco_rec["image_id"]),
@@ -917,6 +955,7 @@ def build_multi_structural_gt(
         "human_captions": list(coco_rec.get("captions") or []),
         "total_instances": len(raw_insts),
         "category_counts": dict(sorted(full_counts.items())),
+        "crowd_categories": crowd_cats,
         "primary_subject": primary_subject,
         "depth_order": depth_order_list,
         "entities": entities,
@@ -928,12 +967,23 @@ def build_multi_structural_gt(
     }
 
 
+def _plain_entity_name(eid: str) -> str:
+    """Strip disambiguation suffix ('person_2' -> 'person') for natural text helpers."""
+    if "_" in eid and eid.rsplit("_", 1)[1].isdigit():
+        return eid.rsplit("_", 1)[0]
+    return eid
+
+
 def format_geometry_helper(ms: dict[str, Any]) -> str:
-    """Compact factual geometry anchor string for Pass 2 grounding (NOT 12-task prose!)."""
+    """Compact factual geometry anchor string (crowd-safe, no numbered IDs, no false 'inside')."""
     parts: list[str] = []
     counts = ms.get("category_counts") or {}
+    crowd = set(ms.get("crowd_categories") or ())
     if counts:
-        c_str = ", ".join(f"{n} {k}" for k, n in list(counts.items())[:12])
+        c_str = ", ".join(
+            (f"many {k}" if k in crowd else f"{n} {k}")
+            for k, n in list(counts.items())[:12]
+        )
         parts.append(f"COCO objects: {c_str}")
     prim = ms.get("primary_subject")
     if prim:
@@ -944,13 +994,19 @@ def format_geometry_helper(ms: dict[str, Any]) -> str:
                 extra.append(ent["depth"]["band"])
             if "keypoints" in ent and ent["keypoints"].get("pose_class"):
                 extra.append(ent["keypoints"]["pose_class"])
-            parts.append(f"primary subject: {prim} ({', '.join(extra)})")
+            parts.append(f"primary subject: {_plain_entity_name(prim)} ({', '.join(extra)})")
     assocs = ms.get("object_subject_associations") or []
     if assocs:
-        a_str = "; ".join(f"{a['subject']} {a['relation'].replace('_', ' ')} {a['object']}" for a in assocs[:5])
+        a_str = "; ".join(
+            f"{_plain_entity_name(a['subject'])} {a['relation'].replace('_', ' ')} {_plain_entity_name(a['object'])}"
+            for a in assocs[:5]
+        )
         parts.append(f"associations: {a_str}")
-    rels = ms.get("spatial_relations") or []
+    rels = [r for r in (ms.get("spatial_relations") or []) if r.get("predicate") != "inside"]
     if rels:
-        r_str = "; ".join(f"{r['subject']} {r['predicate'].replace('_', ' ')} {r['object']}" for r in rels[:5])
+        r_str = "; ".join(
+            f"{_plain_entity_name(r['subject'])} {r['predicate'].replace('_', ' ')} {_plain_entity_name(r['object'])}"
+            for r in rels[:5]
+        )
         parts.append(f"spatial: {r_str}")
     return " | ".join(parts)

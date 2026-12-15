@@ -227,16 +227,54 @@ def test_gap_selection_prompts_and_split_builder_zero_leakage(tmp_path: Path):
     assert pick_depth_for_image(10, "mixed") == "deep"
     assert pick_depth_for_image(11, "mixed") == "medium"
 
-    # Prompt builders
+    # Prompt builders: default Pass 2 omits Helper geometry (no false "inside"), blocks Pass-1 errors
     rec = _sample_coco_rec()
     ms = build_multi_structural_gt(rec)
     p1_ask = build_pass1_prompt(ms)
     assert "Verified objects present:" in p1_ask
+    p1_blind = build_pass1_prompt(ms, include_object_counts=False)
+    assert "Verified objects present:" not in p1_blind
+
     p2_ask, helpers = build_pass2_prompt("deep", "Red coat, blue umbrella.", ms)
     assert "Helper visual notes:" in p2_ask
     assert "Helper caption:" in p2_ask
-    assert "Helper geometry:" in p2_ask
-    assert set(helpers.keys()) == {"visual_notes", "caption", "geometry"}
+    assert "Helper geometry:" not in p2_ask
+    assert set(helpers.keys()) == {"visual_notes", "caption"}
+
+    # Pass-1 error text must NEVER leak into Pass-2 Helper visual notes
+    p2_err, helpers_err = build_pass2_prompt("deep", "<error RuntimeError: boom>", ms)
+    assert "Helper visual notes:" not in p2_err
+    assert "visual_notes" not in helpers_err
+
+    # Opt-in geometry helper omits numbered IDs and false "inside"; crowd count uses "many person"
+    crowd_rec = _sample_coco_rec()
+    crowd_rec["instances"].append({
+        "ann_id": 1004,
+        "label": "cell phone",
+        "supercategory": "electronic",
+        "bbox_xyxy": [140.0, 180.0, 180.0, 230.0],  # completely inside person's box!
+        "area": 2000.0,
+        "iscrowd": 0,
+        "segmentation": [[140, 180, 180, 180, 180, 230, 140, 230]],
+    })
+    crowd_rec["instances"].append({
+        "ann_id": 1005,
+        "label": "person",
+        "supercategory": "person",
+        "bbox_xyxy": [300.0, 100.0, 600.0, 400.0],
+        "area": 90000.0,
+        "iscrowd": 1,
+        "segmentation": None,
+    })
+    ms_crowd = build_multi_structural_gt(crowd_rec)
+    assert "person" in ms_crowd["crowd_categories"]
+    assert not any(
+        r["predicate"] == "inside" and r["object"].startswith("person")
+        for r in ms_crowd["spatial_relations"]
+    )
+    assert "many person" in build_pass1_prompt(ms_crowd)
+    p2_geom, _ = build_pass2_prompt("deep", "Notes.", ms_crowd, include_geometry_helper=True)
+    assert "inside" not in p2_geom and "person_1" not in p2_geom
 
     # load_coco_split_gt on synthetic COCO annotation JSONs
     ann_dir = tmp_path / "ann"
@@ -290,3 +328,60 @@ def test_gap_selection_prompts_and_split_builder_zero_leakage(tmp_path: Path):
     bad_val.write_text(json.dumps({**row_base, "image_id": 101, "coco_split": "val2017"}) + "\n")
     with pytest.raises(AssertionError, match="leakage"):
         build_from_jsonl_files([str(shard_train), str(bad_val)], str(tmp_path / "bad_out"))
+
+
+def test_depth_estimator_mixed_aspect_bucketing():
+    """Regression test: mixed-aspect images ([3, 350, 518] vs [3, 560, 518]) must bucket cleanly."""
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from qwen_symbolic_thinking.tools.coco_gt_geometry import DepthNormalEstimator
+
+    est = DepthNormalEstimator.__new__(DepthNormalEstimator)
+    est.device = "cpu"
+
+    class _MixedAspectProc:
+        def __call__(self, images, return_tensors=None):
+            if return_tensors == "pt":
+                raise ValueError("stack expects each tensor to be equal size")
+            # Mimic DPTImageProcessor keep_aspect_ratio=True returning different (3, H, W) shapes
+            arrs = []
+            for idx, im in enumerate(images):
+                w, h = im.size
+                # Encode distinct spatial ramp per image index so we verify exact output ordering
+                grid = np.linspace(0.0, float(idx + 1), h * w, dtype=np.float32).reshape(h, w)
+                arrs.append(np.stack([grid, grid, grid], axis=0))
+            return {"pixel_values": arrs}
+
+    class _FakeDepthModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.scale = torch.nn.Parameter(torch.ones(1, dtype=torch.float32))
+            self.seen_batch_shapes = []
+
+        def forward(self, pixel_values):
+            self.seen_batch_shapes.append(tuple(pixel_values.shape))
+            # Return mean over channel dim -> (B, H, W)
+            return SimpleNamespace(predicted_depth=pixel_values.mean(dim=1) * self.scale)
+
+    est.processor = _MixedAspectProc()
+    est.model = _FakeDepthModel()
+
+    # Mixed aspect batch: idx 0 & 2 share (350, 518) -> batched together; idx 1 is (560, 518); idx 3 is (420, 518)
+    imgs = [
+        Image.new("RGB", (518, 350)),
+        Image.new("RGB", (518, 560)),
+        Image.new("RGB", (518, 350)),
+        Image.new("RGB", (518, 420)),
+    ]
+    res = est.predict_batch(imgs, out_grid=MASK_GRID)
+    assert len(res) == 4
+    # Must have batched idx 0 and 2 into one (2, 3, 350, 518) forward pass
+    assert (2, 3, 350, 518) in est.model.seen_batch_shapes
+    assert (1, 3, 560, 518) in est.model.seen_batch_shapes
+    assert (1, 3, 420, 518) in est.model.seen_batch_shapes
+    for d01, nrm in res:
+        assert d01.shape == (MASK_GRID, MASK_GRID)
+        assert nrm.shape == (MASK_GRID, MASK_GRID, 3)
+        assert float(d01.min()) >= 0.0 and float(d01.max()) <= 1.0
+        assert np.allclose(np.linalg.norm(nrm, axis=-1), 1.0, atol=1e-4)
+
