@@ -1,0 +1,685 @@
+[
+  {
+    "name": "MD12_smoke_64",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "docci_gap",
+        "docci_split_group": "val",
+        "offset": 0,
+        "limit": 64
+      }
+    }
+  },
+  {
+    "name": "MD12_mega_liminal",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "mega_liminal"
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_docci_val",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "docci_gap",
+        "docci_split_group": "val",
+        "offset": 64,
+        "limit": null
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_docci_train",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "docci_gap",
+        "docci_split_group": "train"
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_ffhq_00",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "ffhq_adult_gap",
+        "shard_idx": 0,
+        "num_shards": 4
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_ffhq_01",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "ffhq_adult_gap",
+        "shard_idx": 1,
+        "num_shards": 4
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_ffhq_02",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "ffhq_adult_gap",
+        "shard_idx": 2,
+        "num_shards": 4
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_ffhq_03",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "ffhq_adult_gap",
+        "shard_idx": 3,
+        "num_shards": 4
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_deepfashion",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "deepfashion_adult_gap",
+        "shard_idx": 0,
+        "num_shards": 1
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_archdaily_00",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "archdaily_30k",
+        "shard_idx": 0,
+        "num_shards": 4,
+        "photo_only": true
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_archdaily_01",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "archdaily_30k",
+        "shard_idx": 1,
+        "num_shards": 4,
+        "photo_only": true
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_archdaily_02",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "archdaily_30k",
+        "shard_idx": 2,
+        "num_shards": 4,
+        "photo_only": true
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_archdaily_03",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "archdaily_30k",
+        "shard_idx": 3,
+        "num_shards": 4,
+        "photo_only": true
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_openimages_00",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "openimages_ln_val",
+        "shard_idx": 0,
+        "num_shards": 5
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_openimages_01",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "openimages_ln_val",
+        "shard_idx": 1,
+        "num_shards": 5
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_openimages_02",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "openimages_ln_val",
+        "shard_idx": 2,
+        "num_shards": 5
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_openimages_03",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "openimages_ln_val",
+        "shard_idx": 3,
+        "num_shards": 5
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "MD12_openimages_04",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "tool": {
+      "module": "multi_domain_dual_extract",
+      "args": {
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "model_id": "Qwen/Qwen3.5-9B",
+        "adapter": "AbstractPhil/qwen3.5-9b-think-symbolic-image",
+        "depth_model_id": "depth-anything/Depth-Anything-V2-Small-hf",
+        "depth_mode": "deep",
+        "wordings": "v1.1",
+        "batch": 48,
+        "depth_batch": 64,
+        "chunk": 512,
+        "checkpoint_every": 1024,
+        "resume_from_hub": true,
+        "max_side": 1024,
+        "min_age": 23.0,
+        "pass1_max_new_tokens": 320,
+        "pass2_max_new_tokens": 896,
+        "out_repo": "AbstractPhil/qwen-thinking-images",
+        "repo_type": "dataset",
+        "out_prefix": "extractions/multi_domain_dual_v1_2",
+        "cache_dir": "/content/multi_domain_cache",
+        "do_ship": true,
+        "dataset": "openimages_ln_val",
+        "shard_idx": 4,
+        "num_shards": 5
+      }
+    },
+    "waits_for_runs": [
+      "MD12_smoke_64"
+    ]
+  },
+  {
+    "name": "BuildMultiDomainSplit_v1_2",
+    "kind": "tool",
+    "needs": "0.1.83",
+    "waits_for_runs": [
+      "MD12_smoke_64",
+      "MD12_mega_liminal",
+      "MD12_docci_val",
+      "MD12_docci_train",
+      "MD12_ffhq_00",
+      "MD12_ffhq_01",
+      "MD12_ffhq_02",
+      "MD12_ffhq_03",
+      "MD12_deepfashion",
+      "MD12_archdaily_00",
+      "MD12_archdaily_01",
+      "MD12_archdaily_02",
+      "MD12_archdaily_03",
+      "MD12_openimages_00",
+      "MD12_openimages_01",
+      "MD12_openimages_02",
+      "MD12_openimages_03",
+      "MD12_openimages_04"
+    ],
+    "tool": {
+      "module": "multi_domain_build_split",
+      "args": {
+        "dataset_repo": "AbstractPhil/qwen-thinking-images",
+        "prefix": "extractions/multi_domain_dual_v1_2/",
+        "split_folder": "rows/multi_domain_lucia_v1_2",
+        "manifest": "hub:AbstractPhil/qwen-thinking-images/manifest_v1.5.jsonl",
+        "ship": true
+      }
+    }
+  }
+]
