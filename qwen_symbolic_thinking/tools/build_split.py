@@ -264,7 +264,8 @@ def run(parts: list[str], split_name: str = "lucia_v1_2", out_repo: str = store.
         ref_split_path: str = "rows/v2/extracted_rows.parquet", ref_label: str = "lucia_v1",
         manifest: str = f"hub:{store.DATA_REPO}/{store.MANIFEST}", probe_name: str | None = None,
         data: str = "/content/data", out_dir: str = "/content/split_out", offline: bool = False,
-        ship: bool = True, update_readme: bool = True, tag: str = "", repo: str | None = None) -> dict:
+        ship: bool = True, update_readme: bool = True, tag: str = "", repo: str | None = None,
+        marker_repo_type: str | None = None) -> dict:
     """Assemble `rows/<split_name>/extracted_rows.parquet` from finished extraction markers, run the comparison audit,
     and optionally publish parquet + audit + README YAML config entry to `out_repo`."""
     import pyarrow.parquet as pq
@@ -272,6 +273,7 @@ def run(parts: list[str], split_name: str = "lucia_v1_2", out_repo: str = store.
     from ..extract import load_manifest
 
     marker_repo = repo or REPO
+    resolved_marker_type = marker_repo_type or ("dataset" if marker_repo in (out_repo, store.DATA_REPO) else "model")
     os.makedirs(data, exist_ok=True)
     os.makedirs(out_dir, exist_ok=True)
 
@@ -281,7 +283,7 @@ def run(parts: list[str], split_name: str = "lucia_v1_2", out_repo: str = store.
         if offline:
             m = store.marker(name, data, offline=True)
         else:
-            m = _fetch_json(marker_repo, f"runs/done/{name}.json", "model", data, force=True)
+            m = _fetch_json(marker_repo, f"runs/done/{name}.json", resolved_marker_type, data, force=True)
         if m.get("status") != "done":
             raise RuntimeError(f"part {name} is not done (status={m.get('status')!r})")
         ex = m.get("extract") or {}

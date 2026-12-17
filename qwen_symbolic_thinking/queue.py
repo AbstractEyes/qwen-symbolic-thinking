@@ -49,12 +49,12 @@ DEFAULT_SCREEN = {"inputs": "hub:screens/inputs/screen_v1.json", "forms": ("full
                   "max_new_tokens": 700}
 
 
-def _fresh(path_in_repo: str, repo: str):
-    """A JSON file of the project repo read fresh, or None when it is not there (the Hub's passing faults are waited out
+def _fresh(path_in_repo: str, repo: str, repo_type: str = "model"):
+    """A JSON file of the queue repo read fresh, or None when it is not there (the Hub's passing faults are waited out
     first, so a rate limit is not read as an empty queue)."""
     from huggingface_hub import hf_hub_download
     try:
-        local = with_retries(lambda: hf_hub_download(repo, path_in_repo, repo_type="model", token=token(), force_download=True),
+        local = with_retries(lambda: hf_hub_download(repo, path_in_repo, repo_type=repo_type, token=token(), force_download=True),
                              f"read {path_in_repo}")
     except Exception:
         return None
@@ -62,24 +62,27 @@ def _fresh(path_in_repo: str, repo: str):
         return json.load(fh)
 
 
-def _repo_files(repo: str) -> set:
-    """The project repo's file list (the Hub's passing faults waited out: hub.with_retries)."""
+def _repo_files(repo: str, repo_type: str = "model") -> set:
+    """The queue repo's file list (the Hub's passing faults waited out: hub.with_retries)."""
     from huggingface_hub import HfApi
-    return set(with_retries(lambda: HfApi(token=token()).list_repo_files(repo), "list the repo's files"))
+    if repo_type == "model":
+        return set(with_retries(lambda: HfApi(token=token()).list_repo_files(repo), "list the repo's files"))
+    return set(with_retries(lambda: HfApi(token=token()).list_repo_files(repo, repo_type=repo_type), "list the repo's files"))
 
 
-def _markers(repo: str, files=None) -> dict:
-    files = _repo_files(repo) if files is None else files
+def _markers(repo: str, files=None, repo_type: str = "model") -> dict:
+    if files is None:
+        files = _repo_files(repo) if repo_type == "model" else _repo_files(repo, repo_type=repo_type)
     return {f[len("runs/done/"):-5]: f for f in files if f.startswith("runs/done/") and f.endswith(".json")}
 
 
 def missing_inputs(spec: dict, files) -> list:
-    """The project-repo paths a spec waits for that are not there yet: its "waits_for", a list of paths such as the training set
+    """The queue-repo paths a spec waits for that are not there yet: its "waits_for", a list of paths such as the training set
     another lane builds. A spec with one missing stays in the queue unmarked (its name is not burnt) until they all exist."""
     return [p for p in spec.get("waits_for") or [] if str(p).strip("/") not in files]
 
 
-def _mark(name: str, payload: dict, repo: str, out_dir: str) -> None:
+def _mark(name: str, payload: dict, repo: str, out_dir: str, repo_type: str = "model") -> None:
     from huggingface_hub import HfApi
     os.makedirs(out_dir, exist_ok=True)
     local = os.path.join(out_dir, f"{name}.json")
@@ -87,7 +90,7 @@ def _mark(name: str, payload: dict, repo: str, out_dir: str) -> None:
         json.dump(payload, fh, indent=1, default=str)
     try:
         with_retries(lambda: HfApi(token=token()).upload_file(path_or_fileobj=local, path_in_repo=f"runs/done/{name}.json", repo_id=repo,
-                                                              repo_type="model", commit_message=f"run {name}: {payload.get('status')}"),
+                                                              repo_type=repo_type, commit_message=f"run {name}: {payload.get('status')}"),
                      f"marker {name}")
     except Exception as e:      # a marker that cannot be written never stops the lane; the local copy stays in out_dir
         print(f"  marker upload gave up ({type(e).__name__}: {str(e)[:120]}); the marker stays in {local}", flush=True)
@@ -131,10 +134,13 @@ def smoke_verdict(log: list, peak_gb, stop_if: dict) -> dict:
                                             "(waits_for_runs) do not start unless it is run again and passes.")}
 
 
-def run_spec(spec: dict, lane: str, repo: str, out_dir: str) -> dict:
+def run_spec(spec: dict, lane: str, repo: str, out_dir: str, repo_type: str = "model") -> dict:
     name = spec["name"]
     started = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    _mark(name, {"status": "started", "lane": lane, "started": started, "spec": spec}, repo, out_dir)
+    if repo_type == "model":
+        _mark(name, {"status": "started", "lane": lane, "started": started, "spec": spec}, repo, out_dir)
+    else:
+        _mark(name, {"status": "started", "lane": lane, "started": started, "spec": spec}, repo, out_dir, repo_type=repo_type)
     result = {"status": "done", "lane": lane, "started": started, "spec": spec}
     if spec["kind"] == "train":
         from . import screen, train
@@ -278,7 +284,7 @@ def transformers_fits(spec: dict, installed: str | None = None) -> bool:
         return True
 
 
-def resumes(spec: dict, repo: str, read=None) -> bool:
+def resumes(spec: dict, repo: str, read=None, repo_type: str = "model") -> bool:
     """Whether a train spec with resume on ("train": {"resume": true}) or a resumable tool spec
     ("tool": {"args": {"resume_from_hub": true, "checkpoint_every": N}}) runs again although it
     has a marker: its marker still says started, so the machine that ran it ended mid-run, and
@@ -295,11 +301,14 @@ def resumes(spec: dict, repo: str, read=None) -> bool:
         can_resume = False
     if not can_resume:
         return False
-    marker = (read or _fresh)(f"runs/done/{spec['name']}.json", repo)
+    if read is not None or repo_type == "model":
+        marker = (read or _fresh)(f"runs/done/{spec['name']}.json", repo)
+    else:
+        marker = _fresh(f"runs/done/{spec['name']}.json", repo, repo_type=repo_type)
     return isinstance(marker, dict) and marker.get("status") == "started"
 
 
-def run_states(spec: dict, markers: dict, repo: str, outcomes: dict | None = None, read=None) -> dict:
+def run_states(spec: dict, markers: dict, repo: str, outcomes: dict | None = None, read=None, repo_type: str = "model") -> dict:
     """The state of each run a spec waits for ("waits_for_runs"): "done", "failed", "started", or None (no marker yet, or one
     that could not be read this poll). A run this lane ran in this process is read from outcomes; another from its marker (read:
     the marker reader, queue._fresh, looked up at the call); a run without a marker is not fetched."""
@@ -308,18 +317,24 @@ def run_states(spec: dict, markers: dict, repo: str, outcomes: dict | None = Non
         if outcomes and name in outcomes:
             out[name] = outcomes[name]
         elif name in markers:
-            marker = (read or _fresh)(f"runs/done/{name}.json", repo)
+            if read is not None or repo_type == "model":
+                marker = (read or _fresh)(f"runs/done/{name}.json", repo)
+            else:
+                marker = _fresh(f"runs/done/{name}.json", repo, repo_type=repo_type)
             out[name] = marker.get("status") if isinstance(marker, dict) else None
         else:
             out[name] = None
     return out
 
 
-def _run_marked(spec: dict, lane: str, repo: str, out_dir: str) -> dict:
+def _run_marked(spec: dict, lane: str, repo: str, out_dir: str, repo_type: str = "model") -> dict:
     """One spec, start to marker: started, then done (with the summaries) or failed (with the error)."""
     print(f"\n[{lane}] == {spec['name']} ({spec['kind']}) at {datetime.now(timezone.utc).strftime('%H:%M:%S')} UTC", flush=True)
     try:
-        result = run_spec(spec, lane, repo, out_dir)
+        if repo_type == "model":
+            result = run_spec(spec, lane, repo, out_dir)
+        else:
+            result = run_spec(spec, lane, repo, out_dir, repo_type=repo_type)
     except Exception as e:
         result = {"status": "failed", "lane": lane, "spec": spec, "error": f"{type(e).__name__}: {str(e)[:500]}",
                   "traceback": traceback.format_exc()[-3000:]}
@@ -327,34 +342,53 @@ def _run_marked(spec: dict, lane: str, repo: str, out_dir: str) -> dict:
     else:
         if result.get("status") == "failed":     # a run that judged its own result (a smoke past its limits)
             print(f"[{lane}] FAILED {spec['name']}: {result.get('error')}", flush=True)
-    _mark(spec["name"], result, repo, out_dir)
+    if repo_type == "model":
+        _mark(spec["name"], result, repo, out_dir)
+    else:
+        _mark(spec["name"], result, repo, out_dir, repo_type=repo_type)
     return result
 
 
 def run_queue(lane: str, repo: str = REPO, out_dir: str = "/content/runs", idle_minutes: int = 45, poll_s: int = 60,
-              wait_hours: float = 12.0) -> list:
+              wait_hours: float = 12.0, repo_type: str = "model") -> list:
     """Work through runs/queue_<lane>.json until it is empty for idle_minutes; returns the names run. The specs run in queue
     order: when the next one waits for inputs another lane builds ("waits_for"), the lane polls for them for up to wait_hours,
     whatever idle_minutes says, and runs nothing past it meanwhile; a spec whose "waits_for_runs" names a run that failed is held
-    back (never started, never marked) and the lane goes on with the rest."""
+    back (never started, never marked) and the lane goes on with the rest. Pass repo_type="dataset" when the queue and its
+    runs/done markers live in a dataset repo (such as AbstractPhil/qwen-thinking-images) rather than the text-model LoRA repo."""
     ran, idle_since, wait_since, waited_on = [], None, None, None
     outcomes, told_held = {}, set()      # the runs this process ran, by name: their status; the held-back specs already reported
     while True:
         try:
-            specs = _fresh(f"runs/queue_{lane}.json", repo) or []
-            files = _repo_files(repo)
+            if repo_type == "model":
+                specs = _fresh(f"runs/queue_{lane}.json", repo) or []
+                files = _repo_files(repo)
+            else:
+                specs = _fresh(f"runs/queue_{lane}.json", repo, repo_type=repo_type) or []
+                files = _repo_files(repo, repo_type=repo_type)
         except Exception as e:      # the Hub still not answering after with_retries' waits: poll again, never leave on it
             if not transient(e):
                 raise
             print(f"[{lane}] the Hub is not answering ({type(e).__name__}); polling again in {poll_s} s", flush=True)
             time.sleep(poll_s)
             continue
-        markers = _markers(repo, files)
-        todo = [s for s in specs if (s["name"] not in markers or s.get("retry") or resumes(s, repo)) and runnable_here(s)]
+        markers = _markers(repo, files) if repo_type == "model" else _markers(repo, files, repo_type=repo_type)
+        todo = [
+            s for s in specs
+            if (
+                s["name"] not in markers
+                or s.get("retry")
+                or (resumes(s, repo) if repo_type == "model" else resumes(s, repo, repo_type=repo_type))
+            )
+            and runnable_here(s)
+        ]
         kept, states = [], {}
         for s in todo:                   # a spec waiting for runs: held back for good once one of them failed
             if s.get("waits_for_runs"):
-                states[s["name"]] = run_states(s, markers, repo, outcomes)
+                if repo_type == "model":
+                    states[s["name"]] = run_states(s, markers, repo, outcomes)
+                else:
+                    states[s["name"]] = run_states(s, markers, repo, outcomes, repo_type=repo_type)
                 failed = [n for n, st in states[s["name"]].items() if st == "failed"]
                 if failed:
                     if s["name"] not in told_held:
@@ -390,12 +424,12 @@ def run_queue(lane: str, repo: str = REPO, out_dir: str = "/content/runs", idle_
             continue
         idle_since = None
         spec = todo[0]
-        result = _run_marked(spec, lane, repo, out_dir)
+        result = _run_marked(spec, lane, repo, out_dir) if repo_type == "model" else _run_marked(spec, lane, repo, out_dir, repo_type=repo_type)
         ran.append(spec["name"])
         outcomes[spec["name"]] = result["status"]
         if result["status"] == "done" and spec["kind"] == "train" and spec.get("after"):
             try:
-                markers = _markers(repo)
+                markers = _markers(repo) if repo_type == "model" else _markers(repo, repo_type=repo_type)
             except Exception as e:  # a follow-up of a training just done has no marker unless retried by hand
                 if not transient(e):
                     raise
@@ -404,5 +438,6 @@ def run_queue(lane: str, repo: str = REPO, out_dir: str = "/content/runs", idle_
                 if follow["name"] in markers and not follow.get("retry"):
                     print(f"[{lane}] {follow['name']} already has a marker; skipped", flush=True)
                     continue
-                outcomes[follow["name"]] = _run_marked(follow, lane, repo, out_dir)["status"]
+                res_f = _run_marked(follow, lane, repo, out_dir) if repo_type == "model" else _run_marked(follow, lane, repo, out_dir, repo_type=repo_type)
+                outcomes[follow["name"]] = res_f["status"]
                 ran.append(follow["name"])
