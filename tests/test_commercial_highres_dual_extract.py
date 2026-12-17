@@ -354,3 +354,41 @@ def test_commercial_queue_dag_and_colab_notebook_syntax():
     for idx, cell in enumerate(nb["cells"]):
         if cell.get("cell_type") == "code":
             ast.parse("".join(cell.get("source") or []), filename=f"cell_{idx}")
+
+
+def test_apply_texture_stream_regression(monkeypatch, tmp_path):
+    """Regression test for v0.1.86: _iter_dataset_stream('apply_texture_qwen') runs without NameError."""
+    from qwen_symbolic_thinking.tools import commercial_highres_dual_extract as mod
+
+    src_im, dst_im = _edited_pair_images((1280, 720))
+    p_src = tmp_path / "Vase___Brass_src.png"
+    p_dst = tmp_path / "Vase___Brass_dst.png"
+    src_im.save(p_src)
+    dst_im.save(p_dst)
+
+    class FakeApi:
+        def __init__(self, token=None):
+            pass
+
+        def list_repo_files(self, repo_id, repo_type="dataset"):
+            return [
+                "dataset/control_object/Vase___Brass.png",
+                "dataset/control_texture/Vase___Brass.png",
+                "dataset/output/Vase___Brass.png",
+            ]
+
+    import huggingface_hub
+    monkeypatch.setattr(huggingface_hub, "HfApi", FakeApi)
+    monkeypatch.setattr(
+        mod,
+        "_download_ephemeral",
+        lambda repo, rf, cd, cleanup_after=True: (str(p_src if "control_object" in rf else p_dst), False),
+    )
+
+    units = list(mod._iter_dataset_stream("apply_texture_qwen", cache_dir=str(tmp_path)))
+    assert len(units) == 1
+    (s_it, _), (d_it, _) = units[0]
+    assert s_it["sample_id"] == "qwentex-Vase___Brass-src"
+    assert d_it["sample_id"] == "qwentex-Vase___Brass-dst"
+    assert s_it["split"] == d_it["split"]
+    assert s_it["metadata"]["edit_diff_geometry"]["is_localized_edit"] is True

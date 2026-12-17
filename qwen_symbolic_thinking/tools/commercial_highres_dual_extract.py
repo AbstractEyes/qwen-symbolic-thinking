@@ -71,6 +71,7 @@ from .multi_domain_dual_extract import (
     _load_resumed_hub_chunks,
     _upload_chunk_checkpoint,
     aggregate_multi_domain_audit,
+    assign_deterministic_split,
     build_generic_geometry_summary,
     build_pass2_prompt,
     format_multi_domain_audit_markdown,
@@ -420,10 +421,10 @@ def _iter_dataset_stream(
 
 def build_commercial_highres_queue(
     *,
-    batch: int = 32,
-    depth_batch: int = 24,
+    batch: int = 64,
+    depth_batch: int = 64,
     checkpoint_every: int = 1024,
-    needs: str = "0.1.85",
+    needs: str = "0.1.86",
 ) -> list[dict[str, Any]]:
     """Build the resumable 26-step `commercial_highres_v1` queue in highest-impact priority order.
 
