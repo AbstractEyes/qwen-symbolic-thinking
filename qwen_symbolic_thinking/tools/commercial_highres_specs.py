@@ -59,14 +59,23 @@ SUPPORTED_CHV1_DATASETS: tuple[str, ...] = (
     "openimages_bbox",
     "abo_objects",
     "pd12m_highres",
+    "pd12m_modern_w2",
     "fashionpedia_highres",
     "flickr2k_apache",
     "nhr_edit",
+    "nhr_edit_w2",
     "omniedit_3d",
+    "omniedit_w2",
     "apply_texture_qwen",
 )
 
-EDIT_PAIR_DATASETS: frozenset[str] = frozenset({"nhr_edit", "omniedit_3d", "apply_texture_qwen"})
+EDIT_PAIR_DATASETS: frozenset[str] = frozenset({
+    "nhr_edit",
+    "nhr_edit_w2",
+    "omniedit_3d",
+    "omniedit_w2",
+    "apply_texture_qwen",
+})
 
 # Official 46 clothed apparel/accessory categories of detection-datasets/fashionpedia (CC BY 4.0)
 FASHIONPEDIA_CATEGORIES: tuple[str, ...] = (
@@ -177,6 +186,8 @@ PINNED_SHARDS: dict[str, tuple[str, ...]] = {
     "openimages_bbox_train": tuple(f"data/train-{i:05d}-of-01103.parquet" for i in range(40)),
     "abo_objects": tuple(f"images_original/train-{i:05d}.parquet" for i in range(28)),
     "pd12m_highres": ("00155.tar", "00156.tar", "00157.tar", "00158.tar"),
+    # Wave-2 Pure Apache/MIT/CC0 Base: 24 untouched PD12M shards filtered for modern full-color photography
+    "pd12m_modern_w2": tuple(f"{i:05d}.tar" for i in range(159, 183)),
     "fashionpedia_highres": (
         "data/train-00000-of-00007-fe108070118553c3.parquet",
         "data/train-00001-of-00007-f41a5a9c38c9005b.parquet",
@@ -194,6 +205,15 @@ PINNED_SHARDS: dict[str, tuple[str, ...]] = {
         f"{NHR_EDIT_P1_REPO}::data-00000-of-00036.parquet::p1s00",
         f"{NHR_EDIT_P2_REPO}::data-00000-of-00037.parquet::p2s00",
     ),
+    # Wave-2 Pure Apache-2.0 NHR-Edit expansion: 6 disjoint shards (12k pairs = 24k imgs)
+    "nhr_edit_w2": (
+        f"{NHR_EDIT_P1_REPO}::data-00001-of-00036.parquet::p1s01",
+        f"{NHR_EDIT_P2_REPO}::data-00001-of-00037.parquet::p2s01",
+        f"{NHR_EDIT_P1_REPO}::data-00002-of-00036.parquet::p1s02",
+        f"{NHR_EDIT_P2_REPO}::data-00002-of-00037.parquet::p2s02",
+        f"{NHR_EDIT_P1_REPO}::data-00003-of-00036.parquet::p1s03",
+        f"{NHR_EDIT_P2_REPO}::data-00003-of-00037.parquet::p2s03",
+    ),
     # Task-balanced across all 5 structural 3D edit tasks + official dev holdout
     "omniedit_3d": (
         "data/dev-00000-of-00001.parquet",
@@ -207,6 +227,19 @@ PINNED_SHARDS: dict[str, tuple[str, ...]] = {
         "data/train-00428-of-00571.parquet",  # attribute_modification
         "data/train-00498-of-00571.parquet",  # env
         "data/train-00499-of-00571.parquet",  # env
+    ),
+    # Wave-2 MIT OmniEdit expansion: 10 disjoint shards balanced 2-per-task across all 5 structural 3D tasks
+    "omniedit_w2": (
+        "data/train-00002-of-00571.parquet",  # addition
+        "data/train-00003-of-00571.parquet",  # addition
+        "data/train-00144-of-00571.parquet",  # removal
+        "data/train-00145-of-00571.parquet",  # removal
+        "data/train-00215-of-00571.parquet",  # swap
+        "data/train-00216-of-00571.parquet",  # swap
+        "data/train-00429-of-00571.parquet",  # attribute_modification
+        "data/train-00430-of-00571.parquet",  # attribute_modification
+        "data/train-00500-of-00571.parquet",  # env
+        "data/train-00501-of-00571.parquet",  # env
     ),
 }
 
@@ -276,6 +309,19 @@ CHV1_DATASET_SPECS: dict[str, dict[str, Any]] = {
         "wave1_quota": 12000,
         "is_edit_pair": False,
     },
+    "pd12m_modern_w2": {
+        "repo": PD12M_REPO,
+        "source": "pd12m_modern",
+        "group": "photo_pd_modern",
+        "license": "CDLA-Permissive-2.0 / CC0 Public Domain (Spawning PD12M >=1024px modern full-color filtered)",
+        "license_tier": "cc0_cdla",
+        "use_helper_caption": True,
+        "val_fraction": 0.05,
+        "min_short_edge": 1024,
+        "max_aspect": 2.2,
+        "wave1_quota": 22000,
+        "is_edit_pair": False,
+    },
     "fashionpedia_highres": {
         "repo": FASHIONPEDIA_REPO,
         "source": "fashionpedia",
@@ -316,6 +362,19 @@ CHV1_DATASET_SPECS: dict[str, dict[str, Any]] = {
         "wave1_quota": 6000,  # pairs (= 12,000 linked src/dst rows)
         "is_edit_pair": True,
     },
+    "nhr_edit_w2": {
+        "repo": NHR_EDIT_P1_REPO,
+        "source": "nhr_edit",
+        "group": "edit_3d",
+        "license": "Apache-2.0 (NoHumanRequired NHR-Edit Wave-2 disjoint high-res edit pairs)",
+        "license_tier": "apache_2_0",
+        "use_helper_caption": True,
+        "val_fraction": 0.05,
+        "min_short_edge": 768,
+        "max_aspect": 2.2,
+        "wave1_quota": 12000,  # pairs (= 24,000 linked src/dst rows)
+        "is_edit_pair": True,
+    },
     "omniedit_3d": {
         "repo": OMNIEDIT_REPO,
         "source": "omniedit_3d",
@@ -324,6 +383,19 @@ CHV1_DATASET_SPECS: dict[str, dict[str, Any]] = {
         "license_tier": "mit",
         "use_helper_caption": False,
         "val_fraction": 0.04,  # plus official dev shard -> val
+        "min_short_edge": 768,
+        "max_aspect": 2.2,
+        "wave1_quota": 6000,  # pairs (= 12,000 linked src/dst rows)
+        "is_edit_pair": True,
+    },
+    "omniedit_w2": {
+        "repo": OMNIEDIT_REPO,
+        "source": "omniedit_3d",
+        "group": "edit_3d",
+        "license": "MIT (TIGER-Lab OmniEdit-Filtered-1.2M Wave-2 disjoint 5-task 3D edit pairs, o_score>=8)",
+        "license_tier": "mit",
+        "use_helper_caption": False,
+        "val_fraction": 0.05,
         "min_short_edge": 768,
         "max_aspect": 2.2,
         "wave1_quota": 6000,  # pairs (= 12,000 linked src/dst rows)
@@ -345,6 +417,66 @@ CHV1_DATASET_SPECS: dict[str, dict[str, Any]] = {
 }
 
 assert all(v["license_tier"] in COMMERCIAL_CLEAN_TIERS for v in CHV1_DATASET_SPECS.values())
+
+# Anti-vintage / archival-artifact filters for `pd12m_modern_w2` (keeps modern full-color Wikimedia/iNaturalist photos)
+PD12M_VINTAGE_CAPTION_RE = re.compile(
+    r"\b("
+    r"black and white|black-and-white|grayscale|greyscale|monochrome|sepia|"
+    r"daguerreotype|ambrotype|tintype|old photo|vintage photo|archival|historical photo|"
+    r"silver coin|gold coin|bronze coin|copper coin|coin|medal|medallion|token|banknote|"
+    r"postage stamp|stamp|postcard|herbarium|specimen|barcode|catalog|plate no|"
+    r"framed in a photo frame|picture frame|photo frame|oil on canvas|oil painting|watercolor|"
+    r"etching|engraving|woodcut|lithograph|manuscript|parchment|calligraphy|inscription|"
+    r"diagram|schematic|chart|map of|18th century|19th century|1[5678]\d\d|19[0-4]\d"
+    r")\b",
+    re.I,
+)
+PD12M_MUSEUM_SOURCE_RE = re.compile(
+    r"(museum|heritage|library|archive|fotothek|entomology|rijksmuseum|smithsonian|gallery)",
+    re.I,
+)
+
+
+def passes_pd12m_modern_color_gate(
+    im: Image.Image,
+    caption: str = "",
+    meta: Optional[dict[str, Any]] = None,
+) -> bool:
+    """Reject B&W/sepia archival scans, coins, museum specimen cards, and framed paintings from PD12M."""
+    if caption and PD12M_VINTAGE_CAPTION_RE.search(caption):
+        return False
+    if isinstance(meta, dict):
+        src = str(meta.get("source") or "")
+        if src and PD12M_MUSEUM_SOURCE_RE.search(src):
+            return False
+        title = str(meta.get("title") or "")
+        if title and PD12M_VINTAGE_CAPTION_RE.search(title):
+            return False
+    arr = np.asarray(im.resize((64, 64), Image.BILINEAR).convert("RGB"), dtype=np.float32)
+    cmax = arr.max(axis=2)
+    cmin = arr.min(axis=2)
+    chroma = cmax - cmin
+    # Reject grayscale / monochrome / near-flat scans
+    if float(chroma.mean()) < 10.5 or float(np.percentile(chroma, 90)) < 24.0:
+        return False
+    sat = chroma / np.maximum(cmax, 1.0)
+    if float(sat.mean()) < 0.085:
+        return False
+    # Reject sepia monochrome scans (R consistently > G > B with almost no blue-green or red-green variance)
+    rg = arr[:, :, 0] - arr[:, :, 1]
+    gb = arr[:, :, 1] - arr[:, :, 2]
+    if float((rg >= 0).mean()) > 0.96 and float((gb >= 0).mean()) > 0.96 and float(np.std(rg - gb)) < 8.5:
+        return False
+    # Reject uniform white-card (coins/specimens) or black-border archival scans across all 4 edges
+    border = np.concatenate(
+        [arr[:2, :, :].reshape(-1, 3), arr[-2:, :, :].reshape(-1, 3), arr[:, :2, :].reshape(-1, 3), arr[:, -2:, :].reshape(-1, 3)],
+        axis=0,
+    )
+    white_border = float((border > 240.0).all(axis=1).mean())
+    black_border = float((border < 15.0).all(axis=1).mean())
+    if white_border > 0.82 or black_border > 0.88:
+        return False
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -798,10 +930,12 @@ def iter_pd12m_tar(
     remote_path: str,
     local_path: str,
     *,
+    dataset: str = "pd12m_highres",
+    modern_color_only: bool = False,
     max_side: Optional[int] = MAX_SIDE,
     resumed_ids: Optional[set[str]] = None,
 ) -> Iterator[tuple[dict[str, Any], Image.Image]]:
-    spec = CHV1_DATASET_SPECS["pd12m_highres"]
+    spec = CHV1_DATASET_SPECS[dataset]
     skip = resumed_ids or set()
     pending_img: dict[str, bytes] = {}
     pending_cap: dict[str, str] = {}
@@ -826,11 +960,13 @@ def iter_pd12m_tar(
         w, h = im0.size
         if not passes_resolution_gate(w, h, min_short_edge=spec["min_short_edge"], max_aspect=spec["max_aspect"]):
             return None
+        if modern_color_only and not passes_pd12m_modern_color_gate(im0, caption=cap_clean, meta=meta_j):
+            return None
         im = bounded(im0, max_side) if max_side else im0
-        split = assign_deterministic_split("pd12m_highres", stem, float(spec["val_fraction"]))
+        split = assign_deterministic_split(dataset, stem, float(spec["val_fraction"]))
         item = {
             "sample_id": sid,
-            "dataset": "pd12m_highres",
+            "dataset": dataset,
             "source": spec["source"],
             "source_id": stem,
             "split": split,
@@ -846,6 +982,7 @@ def iter_pd12m_tar(
                 "width": w,
                 "height": h,
                 "sha256": _sha16(raw_bytes),
+                **({"modern_color_gated": True} if modern_color_only else {}),
             },
             "image_spec": {
                 "kind": "wds_tar_member",
@@ -1031,6 +1168,7 @@ def iter_nhr_edit_parquet(
     part_tag: str,
     local_path: str,
     *,
+    dataset: str = "nhr_edit",
     max_side: Optional[int] = MAX_SIDE,
     resumed_ids: Optional[set[str]] = None,
     min_diff_area: float = 0.008,
@@ -1038,12 +1176,12 @@ def iter_nhr_edit_parquet(
     """Stream verified high-res pixel-aligned Apache-2.0 edit pairs `(src_item, src_im, dst_item, dst_im)`."""
     import pyarrow.parquet as pq
 
-    spec = CHV1_DATASET_SPECS["nhr_edit"]
+    spec = CHV1_DATASET_SPECS[dataset]
     skip = resumed_ids or set()
     pf = pq.ParquetFile(local_path)
     want = (
         "sample_id", "source_image", "edited_image", "edit_instruction", "category",
-        "kind", "style", "original_prompt", "composite_group_id", "img_width", "img_height",
+        "kind", "style", "original_prompt", "original_seed", "composite_group_id", "img_width", "img_height",
     )
     cols = [c for c in want if c in pf.schema_arrow.names]
     row_off = 0
@@ -1078,8 +1216,11 @@ def iter_nhr_edit_parquet(
             diff_geom = compute_edit_diff_geometry(s_im0, d_im0)
             if diff_geom["diff_area_frac"] < float(min_diff_area):
                 continue
-            # Split by composite_group_id so sibling edits never leak across train/val!
-            grp_key = str(r.get("composite_group_id") if r.get("composite_group_id") is not None else raw_sid)
+            # Split by original_seed (Wave-2) / composite_group_id (Wave-1) so sibling edits never leak across train/val!
+            if dataset != "nhr_edit" and r.get("original_seed") is not None:
+                grp_key = str(r.get("original_seed"))
+            else:
+                grp_key = str(r.get("composite_group_id") if r.get("composite_group_id") is not None else raw_sid)
             split = assign_deterministic_split("nhr_edit", grp_key, float(spec["val_fraction"]))
             s_im = bounded(s_im0, max_side) if max_side else s_im0
             d_im = bounded(d_im0, max_side) if max_side else d_im0
@@ -1098,7 +1239,7 @@ def iter_nhr_edit_parquet(
             }
             src_item = {
                 "sample_id": src_sid,
-                "dataset": "nhr_edit",
+                "dataset": dataset,
                 "source": spec["source"],
                 "source_id": f"{part_tag}/{raw_sid}/src",
                 "split": split,
@@ -1120,7 +1261,7 @@ def iter_nhr_edit_parquet(
             }
             dst_item = {
                 "sample_id": dst_sid,
-                "dataset": "nhr_edit",
+                "dataset": dataset,
                 "source": spec["source"],
                 "source_id": f"{part_tag}/{raw_sid}/dst",
                 "split": split,
@@ -1148,6 +1289,7 @@ def iter_omniedit_parquet(
     remote_path: str,
     local_path: str,
     *,
+    dataset: str = "omniedit_3d",
     max_side: Optional[int] = MAX_SIDE,
     resumed_ids: Optional[set[str]] = None,
     min_o_score: float = 8.0,
@@ -1157,7 +1299,7 @@ def iter_omniedit_parquet(
     """Stream quality-filtered, 3D-structural MIT edit pairs from OmniEdit-Filtered-1.2M."""
     import pyarrow.parquet as pq
 
-    spec = CHV1_DATASET_SPECS["omniedit_3d"]
+    spec = CHV1_DATASET_SPECS[dataset]
     skip = resumed_ids or set()
     is_dev = os.path.basename(remote_path).startswith("dev-")
     pf = pq.ParquetFile(local_path)
@@ -1231,7 +1373,7 @@ def iter_omniedit_parquet(
             }
             src_item = {
                 "sample_id": src_sid,
-                "dataset": "omniedit_3d",
+                "dataset": dataset,
                 "source": spec["source"],
                 "source_id": f"{oid}/src",
                 "split": split,
@@ -1253,7 +1395,7 @@ def iter_omniedit_parquet(
             }
             dst_item = {
                 "sample_id": dst_sid,
-                "dataset": "omniedit_3d",
+                "dataset": dataset,
                 "source": spec["source"],
                 "source_id": f"{oid}/dst",
                 "split": split,

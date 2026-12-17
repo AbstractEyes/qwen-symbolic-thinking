@@ -120,7 +120,7 @@ CHV1_PASS1_PROMPTS: dict[str, str] = {
 
 
 def build_chv1_pass1_prompt(dataset: str) -> str:
-    if dataset in ("nhr_edit", "omniedit_3d"):
+    if dataset in ("nhr_edit", "nhr_edit_w2", "omniedit_3d", "omniedit_w2"):
         return CHV1_PASS1_PROMPTS["edit_3d"]
     return CHV1_PASS1_PROMPTS.get(dataset, CHV1_PASS1_PROMPTS["default"])
 
@@ -254,12 +254,20 @@ def _iter_dataset_stream(
                 if do_rm:
                     _safe_unlink(lp)
 
-    elif dataset == "pd12m_highres":
-        shards = slice_shard(PINNED_SHARDS["pd12m_highres"], shard_idx=shard_idx, num_shards=num_shards)
+    elif dataset in ("pd12m_highres", "pd12m_modern_w2"):
+        shards = slice_shard(PINNED_SHARDS[dataset], shard_idx=shard_idx, num_shards=num_shards)
+        modern_only = dataset == "pd12m_modern_w2"
         for rf in shards:
             lp, do_rm = _download_ephemeral(PD12M_REPO, rf, cache_dir, cleanup_after=cleanup_ephemeral)
             try:
-                for it, im in iter_pd12m_tar(rf, lp, max_side=max_side, resumed_ids=skip):
+                for it, im in iter_pd12m_tar(
+                    rf,
+                    lp,
+                    dataset=dataset,
+                    modern_color_only=modern_only,
+                    max_side=max_side,
+                    resumed_ids=skip,
+                ):
                     u = _gate_and_yield([(it, im)])
                     if u is not None:
                         yield u
@@ -294,14 +302,14 @@ def _iter_dataset_stream(
             if limit is not None and emitted_units >= int(limit):
                 return
 
-    elif dataset == "nhr_edit":
-        entries = slice_shard(PINNED_SHARDS["nhr_edit"], shard_idx=shard_idx, num_shards=num_shards)
+    elif dataset in ("nhr_edit", "nhr_edit_w2"):
+        entries = slice_shard(PINNED_SHARDS[dataset], shard_idx=shard_idx, num_shards=num_shards)
         for entry in entries:
             repo_id, rf, part_tag = entry.split("::")
             lp, do_rm = _download_ephemeral(repo_id, rf, cache_dir, cleanup_after=cleanup_ephemeral)
             try:
                 for s_it, s_im, d_it, d_im in iter_nhr_edit_parquet(
-                    repo_id, rf, part_tag, lp, max_side=max_side, resumed_ids=skip
+                    repo_id, rf, part_tag, lp, dataset=dataset, max_side=max_side, resumed_ids=skip
                 ):
                     u = _gate_and_yield([(s_it, s_im), (d_it, d_im)])
                     if u is not None:
@@ -312,12 +320,14 @@ def _iter_dataset_stream(
                 if do_rm:
                     _safe_unlink(lp)
 
-    elif dataset == "omniedit_3d":
-        shards = slice_shard(PINNED_SHARDS["omniedit_3d"], shard_idx=shard_idx, num_shards=num_shards)
+    elif dataset in ("omniedit_3d", "omniedit_w2"):
+        shards = slice_shard(PINNED_SHARDS[dataset], shard_idx=shard_idx, num_shards=num_shards)
         for rf in shards:
             lp, do_rm = _download_ephemeral(OMNIEDIT_REPO, rf, cache_dir, cleanup_after=cleanup_ephemeral)
             try:
-                for s_it, s_im, d_it, d_im in iter_omniedit_parquet(rf, lp, max_side=max_side, resumed_ids=skip):
+                for s_it, s_im, d_it, d_im in iter_omniedit_parquet(
+                    rf, lp, dataset=dataset, max_side=max_side, resumed_ids=skip
+                ):
                     u = _gate_and_yield([(s_it, s_im), (d_it, d_im)])
                     if u is not None:
                         yield u
@@ -421,20 +431,19 @@ def _iter_dataset_stream(
 
 def build_commercial_highres_queue(
     *,
-    batch: int = 64,
-    depth_batch: int = 64,
+    batch: int = 128,
+    depth_batch: int = 128,
     checkpoint_every: int = 1024,
-    needs: str = "0.1.87",
+    needs: str = "0.1.88",
 ) -> list[dict[str, Any]]:
-    """Build the resumable 26-step `commercial_highres_v1` queue in highest-impact priority order.
+    """Build the resumable `commercial_highres_v1` queue in Apache-First priority order.
 
     Order:
-      0. `CHV1_smoke_nhr_32`       (16 NHR-Edit pairs = 32 rows; live ~60s gate on compact 3.6GB shard)
-      1. Edit & 3D Counterfactuals (`apply_texture_qwen`, `nhr_edit` 6k pairs, `omniedit_3d` 6k pairs)
-      2. 1:1 Square Cure + GT Boxes (`commoncatalog_sq` 12k, `openimages_bbox` 25k)
-      3. Pure Apache Texture + Studio Objects + Apparel Masks + Multi-AR + CC0 (`flickr2k`, `abo`,
-         `fashionpedia`, `commoncatalog_ar`, `pd12m`)
-      4. `BuildCommercialHighResSplit_v1` (automatic commercial-clean Parquet + edit_pairs assembly)
+      0. `CHV1_smoke_nhr_32`       (16 NHR-Edit pairs = 32 rows; live ~60s gate)
+      1. Pure Apache-2.0 / MIT / CC0-CDLA Base (Wave-1 + Wave-2 = ~96.8k native high-res + 3D-edit imgs)
+         -> `BuildApacheBaseSplit_v1` (ships `apache_mit_cc0_{train,val,edit_pairs}.parquet` immediately!)
+      2. Commercial-Clean CC-BY Finetune Expansion (`commoncatalog_sq/ar`, `openimages_bbox`, `abo`, `fashionpedia`)
+         -> `BuildCommercialHighResSplit_v1` (full commercial-clean assembly)
     """
     base_args: dict[str, Any] = {
         "model_id": DEFAULT_MODEL,
@@ -457,11 +466,16 @@ def build_commercial_highres_queue(
         "do_ship": True,
     }
 
-    def _spec(name: str, extra_args: dict[str, Any], waits: Optional[list[str]] = None) -> dict[str, Any]:
+    def _spec(
+        name: str,
+        extra_args: dict[str, Any],
+        waits: Optional[list[str]] = None,
+        step_needs: Optional[str] = None,
+    ) -> dict[str, Any]:
         s: dict[str, Any] = {
             "name": name,
             "kind": "tool",
-            "needs": needs,
+            "needs": step_needs or needs,
             "tool": {
                 "module": "commercial_highres_dual_extract",
                 "args": {**base_args, **extra_args},
@@ -472,115 +486,177 @@ def build_commercial_highres_queue(
         return s
 
     gate = ["CHV1_smoke_nhr_32"]
-    specs: list[dict[str, Any]] = [
-        # Gate 0: 16 NHR-Edit pairs = 32 rows from compact 3.6GB shard (proves dual-pass + depth + diff_geom)
+    apache_specs: list[dict[str, Any]] = [
+        # Gate 0: 16 NHR-Edit pairs = 32 rows from compact 3.6GB shard
         _spec(
             "CHV1_smoke_nhr_32",
             {"dataset": "nhr_edit", "shard_idx": 0, "num_shards": 3, "offset": 0, "limit": 16},
+            step_needs="0.1.85",
         ),
-        # Priority 1: Commercial-Clean 3D / Mask / Material Edit Pairs (MASSIVE 3D gains!)
-        _spec(
-            "CHV1_apply_texture",
-            {"dataset": "apply_texture_qwen", "shard_idx": 0, "num_shards": 1},
-            waits=gate,
-        ),
+        # Wave-1 Pure Apache-2.0 / MIT / CC0-CDLA
         _spec(
             "CHV1_nhr_edit_00",
             {"dataset": "nhr_edit", "shard_idx": 0, "num_shards": 3, "offset": 16, "limit": 1500},
             waits=gate,
+            step_needs="0.1.85",
         ),
         _spec(
             "CHV1_nhr_edit_01",
             {"dataset": "nhr_edit", "shard_idx": 1, "num_shards": 3, "limit": 2250},
             waits=gate,
+            step_needs="0.1.85",
         ),
         _spec(
             "CHV1_nhr_edit_02",
             {"dataset": "nhr_edit", "shard_idx": 2, "num_shards": 3, "limit": 2250},
             waits=gate,
+            step_needs="0.1.85",
         ),
     ]
-    # OmniEdit-Filtered-1.2M: 5 balanced shards across dev + all 5 structural tasks (~6,000 pairs = 12k rows)
     for si in range(5):
-        specs.append(
+        apache_specs.append(
             _spec(
                 f"CHV1_omniedit_{si:02d}",
                 {"dataset": "omniedit_3d", "shard_idx": si, "num_shards": 5, "limit": 1200},
                 waits=gate,
+                step_needs="0.1.87" if si < 3 else "0.1.85",
             )
         )
-
-    # Priority 2: Native 1024+ 1:1 Square Cure + High-Res Multi-Object GT Boxes
-    for si in range(2):
-        specs.append(
-            _spec(
-                f"CHV1_ccby_sq_{si:02d}",
-                {"dataset": "commoncatalog_sq", "shard_idx": si, "num_shards": 2, "limit": 6000},
-                waits=gate,
-            )
-        )
-    specs.append(
-        _spec(
-            "CHV1_oibbox_val",
-            {"dataset": "openimages_bbox", "openimages_split": "val", "shard_idx": 0, "num_shards": 1, "limit": 2000},
-            waits=gate,
-        )
-    )
-    for si in range(4):
-        specs.append(
-            _spec(
-                f"CHV1_oibbox_{si:02d}",
-                {"dataset": "openimages_bbox", "openimages_split": "train", "shard_idx": si, "num_shards": 4, "limit": 5750},
-                waits=gate,
-            )
-        )
-
-    # Priority 3: Pure Apache 2K Texture + Studio Objects + Masked Adult Apparel + Multi-AR + CC0 Diversity
-    specs.append(
+    apache_specs.append(
         _spec(
             "CHV1_flickr2k",
             {"dataset": "flickr2k_apache", "shard_idx": 0, "num_shards": 1},
             waits=gate,
+            step_needs="0.1.85",
         )
     )
     for si in range(2):
-        specs.append(
-            _spec(
-                f"CHV1_abo_{si:02d}",
-                {"dataset": "abo_objects", "shard_idx": si, "num_shards": 2, "limit": 6000},
-                waits=gate,
-            )
-        )
-    for si in range(2):
-        specs.append(
-            _spec(
-                f"CHV1_fashionpedia_{si:02d}",
-                {"dataset": "fashionpedia_highres", "shard_idx": si, "num_shards": 2, "limit": 4000},
-                waits=gate,
-            )
-        )
-    for si in range(3):
-        specs.append(
-            _spec(
-                f"CHV1_ccby_ar_{si:02d}",
-                {"dataset": "commoncatalog_ar", "shard_idx": si, "num_shards": 3, "limit": 6000},
-                waits=gate,
-            )
-        )
-    for si in range(2):
-        specs.append(
+        apache_specs.append(
             _spec(
                 f"CHV1_pd12m_{si:02d}",
                 {"dataset": "pd12m_highres", "shard_idx": si, "num_shards": 2, "limit": 6000},
                 waits=gate,
+                step_needs="0.1.85",
+            )
+        )
+    apache_specs.append(
+        _spec(
+            "CHV1_apply_texture_v2",
+            {"dataset": "apply_texture_qwen", "shard_idx": 0, "num_shards": 1},
+            waits=gate,
+            step_needs="0.1.86",
+        )
+    )
+
+    # Wave-2 Pure Apache-2.0 / MIT / CC0-CDLA Base Expansion (+58k modern high-res + 3D-edit imgs)
+    for si in range(6):
+        apache_specs.append(
+            _spec(
+                f"CHV1_nhr_w2_{si:02d}",
+                {"dataset": "nhr_edit_w2", "shard_idx": si, "num_shards": 6, "limit": 2000},
+                waits=gate,
+                step_needs="0.1.88",
+            )
+        )
+    for si in range(5):
+        apache_specs.append(
+            _spec(
+                f"CHV1_omniedit_w2_{si:02d}",
+                {"dataset": "omniedit_w2", "shard_idx": si, "num_shards": 5, "limit": 1200},
+                waits=gate,
+                step_needs="0.1.88",
+            )
+        )
+    for si in range(4):
+        apache_specs.append(
+            _spec(
+                f"CHV1_pd12m_modern_{si:02d}",
+                {"dataset": "pd12m_modern_w2", "shard_idx": si, "num_shards": 4, "limit": 5500},
+                waits=gate,
+                step_needs="0.1.88",
             )
         )
 
-    all_extract = [s["name"] for s in specs]
+    apache_extract_names = [s["name"] for s in apache_specs]
+    specs: list[dict[str, Any]] = list(apache_specs)
+    specs.append({
+        "name": "BuildApacheBaseSplit_v1",
+        "kind": "tool",
+        "needs": "0.1.88",
+        "waits_for_runs": apache_extract_names,
+        "tool": {
+            "module": "commercial_highres_build_split",
+            "args": {
+                "dataset_repo": EXTRACTION_REPO,
+                "prefix": f"{DEFAULT_CHV1_OUT_PREFIX}/",
+                "split_folder": DEFAULT_CHV1_SPLIT_FOLDER,
+                "ship": True,
+            },
+        },
+    })
+
+    # Tier 2: Commercial-Clean CC-BY Finetune Expansion (after pure Apache base split ships)
+    ccby_specs: list[dict[str, Any]] = []
+    for si in range(2):
+        ccby_specs.append(
+            _spec(
+                f"CHV1_ccby_sq_{si:02d}",
+                {"dataset": "commoncatalog_sq", "shard_idx": si, "num_shards": 2, "limit": 6000},
+                waits=gate,
+                step_needs="0.1.85",
+            )
+        )
+    ccby_specs.append(
+        _spec(
+            "CHV1_oibbox_val",
+            {"dataset": "openimages_bbox", "openimages_split": "val", "shard_idx": 0, "num_shards": 1, "limit": 2000},
+            waits=gate,
+            step_needs="0.1.85",
+        )
+    )
+    for si in range(4):
+        ccby_specs.append(
+            _spec(
+                f"CHV1_oibbox_{si:02d}",
+                {"dataset": "openimages_bbox", "openimages_split": "train", "shard_idx": si, "num_shards": 4, "limit": 5750},
+                waits=gate,
+                step_needs="0.1.85",
+            )
+        )
+    for si in range(2):
+        ccby_specs.append(
+            _spec(
+                f"CHV1_abo_{si:02d}",
+                {"dataset": "abo_objects", "shard_idx": si, "num_shards": 2, "limit": 6000},
+                waits=gate,
+                step_needs="0.1.85",
+            )
+        )
+    for si in range(2):
+        ccby_specs.append(
+            _spec(
+                f"CHV1_fashionpedia_{si:02d}",
+                {"dataset": "fashionpedia_highres", "shard_idx": si, "num_shards": 2, "limit": 4000},
+                waits=gate,
+                step_needs="0.1.85",
+            )
+        )
+    for si in range(3):
+        ccby_specs.append(
+            _spec(
+                f"CHV1_ccby_ar_{si:02d}",
+                {"dataset": "commoncatalog_ar", "shard_idx": si, "num_shards": 3, "limit": 6000},
+                waits=gate,
+                step_needs="0.1.85",
+            )
+        )
+
+    specs.extend(ccby_specs)
+    all_extract = apache_extract_names + [s["name"] for s in ccby_specs]
     specs.append({
         "name": "BuildCommercialHighResSplit_v1",
         "kind": "tool",
-        "needs": needs,
+        "needs": "0.1.88",
         "waits_for_runs": all_extract,
         "tool": {
             "module": "commercial_highres_build_split",

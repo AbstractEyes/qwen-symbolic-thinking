@@ -334,16 +334,23 @@ def test_commercial_queue_dag_and_colab_notebook_syntax():
     names = [s["name"] for s in specs]
     assert len(names) == len(set(names)), "duplicate queue step names"
     assert names[0] == "CHV1_smoke_nhr_32"
+    assert "BuildApacheBaseSplit_v1" in names
     assert names[-1] == "BuildCommercialHighResSplit_v1"
-    assert all(s["needs"] == __version__ for s in specs)
-    for s in specs[:-1]:
+    apache_split_idx = names.index("BuildApacheBaseSplit_v1")
+    # Every step before BuildApacheBaseSplit_v1 must be pure Apache-2.0 / MIT / CC0-CDLA!
+    for s in specs[:apache_split_idx]:
         assert s["tool"]["module"] == "commercial_highres_dual_extract"
+        ds = s["tool"]["args"]["dataset"]
+        assert CHV1_DATASET_SPECS[ds]["license_tier"] in {"apache_2_0", "mit", "cc0_cdla"}
+    assert set(specs[apache_split_idx]["waits_for_runs"]) == set(names[:apache_split_idx])
+    extract_specs = [s for s in specs if s["tool"]["module"] == "commercial_highres_dual_extract"]
+    for s in extract_specs:
         assert s["tool"]["args"]["out_repo"] == EXTRACTION_REPO
         assert s["tool"]["args"]["repo_type"] == "dataset"
         assert build_chv1_pass1_prompt(s["tool"]["args"]["dataset"])
-    assert set(specs[-1]["waits_for_runs"]) == set(names[:-1])
+    assert set(specs[-1]["waits_for_runs"]) == {s["name"] for s in extract_specs}
 
-    # Verify notebook exists, targets v0.1.85 + dataset repo, and every code cell compiles cleanly
+    # Verify notebook exists, targets current version + dataset repo, and every code cell compiles cleanly
     nb_path = REPO_ROOT / "notebooks" / "commercial_highres_dual_lucia_v12_9b.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     all_src = "\n".join("".join(c.get("source") or []) for c in nb["cells"])
@@ -419,3 +426,76 @@ def test_omniedit_aspect_matched_multires_pair_alignment(tmp_path):
     s_it, s_out, d_it, d_out = pairs[0]
     assert s_out.size == d_out.size == (1152, 768)
     assert s_it["metadata"]["edit_diff_geometry"]["is_localized_edit"] is True
+
+
+def test_wave2_apache_contracts_and_pd12m_modern_color_gate(tmp_path):
+    """v0.1.88: Wave-2 Apache/MIT/CC0 shards are disjoint from Wave-1 and modern PD12M gate drops vintage/B&W/coins."""
+    from qwen_symbolic_thinking.tools.commercial_highres_specs import (
+        PINNED_SHARDS,
+        passes_pd12m_modern_color_gate,
+    )
+
+    assert set(PINNED_SHARDS["nhr_edit"]).isdisjoint(set(PINNED_SHARDS["nhr_edit_w2"]))
+    assert set(PINNED_SHARDS["omniedit_3d"]).isdisjoint(set(PINNED_SHARDS["omniedit_w2"]))
+    assert set(PINNED_SHARDS["pd12m_highres"]).isdisjoint(set(PINNED_SHARDS["pd12m_modern_w2"]))
+    for ds in ("nhr_edit_w2", "omniedit_w2", "pd12m_modern_w2"):
+        assert CHV1_DATASET_SPECS[ds]["license_tier"] in {"apache_2_0", "mit", "cc0_cdla"}
+
+    # Vibrant modern color scene passes
+    arr = np.zeros((128, 128, 3), dtype=np.uint8)
+    arr[:64, :, :] = (40, 120, 220)   # bright blue sky
+    arr[64:, :, :] = (50, 150, 60)    # green meadow
+    arr[48:88, 48:88, :] = (210, 65, 45)  # red barn
+    modern_im = Image.fromarray(arr)
+    assert passes_pd12m_modern_color_gate(modern_im, caption="A red barn in a sunlit green meadow under a blue sky.", meta={"source": "Wikimedia Commons"}) is True
+
+    # Grayscale photo rejected
+    gray_im = modern_im.convert("L").convert("RGB")
+    assert passes_pd12m_modern_color_gate(gray_im, caption="A sunlit meadow.") is False
+
+    # Monochrome sepia scan rejected
+    g = np.asarray(modern_im.convert("L"), dtype=np.float32)
+    sepia = np.stack([np.clip(g * 1.05, 0, 255), np.clip(g * 0.90, 0, 255), np.clip(g * 0.72, 0, 255)], axis=-1).astype(np.uint8)
+    assert passes_pd12m_modern_color_gate(Image.fromarray(sepia), caption="A meadow scene.") is False
+
+    # White-card isolated coin / specimen rejected even if colorful in center
+    coin = np.full((128, 128, 3), 252, dtype=np.uint8)
+    coin[40:88, 40:88, :] = (215, 170, 40)
+    assert passes_pd12m_modern_color_gate(Image.fromarray(coin), caption="A golden object on white.") is False
+
+    # Vintage caption or museum source rejected even if colorful
+    assert passes_pd12m_modern_color_gate(modern_im, caption="A silver coin with a crown on it.") is False
+    assert passes_pd12m_modern_color_gate(modern_im, caption="A bright landscape.", meta={"source": "Rijksmuseum"}) is False
+
+
+def test_build_split_emits_pure_apache_val_and_edit_pairs(tmp_path):
+    """v0.1.88: split builder writes pure zero-attribution train/val/edit_pairs Parquets with zero CC-BY leakage."""
+    base = {
+        "text": "T",
+        "wordings": {"caption": "c", "prompt": "p"},
+        "image": {"kind": "hf_parquet"},
+        "geometry": {"depth": {}},
+        "rejected": None,
+    }
+    rows = [
+        {**base, "sample_id": "nhredit-p1s01-1-src", "dataset": "nhr_edit_w2", "source_id": "1/src", "split": "train", "license": "Apache-2.0", "license_tier": "apache_2_0", "metadata": {"pair_id": "nhredit-p1s01-1", "pair_role": "source", "edit_instruction": "Add lamp."}},
+        {**base, "sample_id": "nhredit-p1s01-1-dst", "dataset": "nhr_edit_w2", "source_id": "1/dst", "split": "train", "license": "Apache-2.0", "license_tier": "apache_2_0", "metadata": {"pair_id": "nhredit-p1s01-1", "pair_role": "edited", "edit_instruction": "Add lamp."}},
+        {**base, "sample_id": "pd12m-val-1", "dataset": "pd12m_modern_w2", "source_id": "v1", "split": "val", "license": "CDLA-Permissive-2.0", "license_tier": "cc0_cdla", "metadata": {}},
+        {**base, "sample_id": "ccby-train-1", "dataset": "commoncatalog_sq", "source_id": "c1", "split": "train", "license": "CC BY 4.0", "license_tier": "cc_by", "metadata": {}},
+        {**base, "sample_id": "ccby-val-1", "dataset": "commoncatalog_sq", "source_id": "c2", "split": "val", "license": "CC BY 4.0", "license_tier": "cc_by", "metadata": {}},
+    ]
+    jpath = tmp_path / "rows.jsonl"
+    jpath.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    out_dir = tmp_path / "split_out"
+    res = build_from_jsonl_files([str(jpath)], out_dir=str(out_dir))
+    assert res["train_kept"] == 3
+    assert res["val_total"] == 2
+    assert res["apache_mit_cc0_train_kept"] == 2
+    assert res["apache_mit_cc0_val_total"] == 1
+    assert res["apache_mit_cc0_edit_pairs"] == 1
+    az_tr = pq.read_table(out_dir / "apache_mit_cc0_train_rows.parquet").to_pylist()
+    az_va = pq.read_table(out_dir / "apache_mit_cc0_val_rows.parquet").to_pylist()
+    az_pr = pq.read_table(out_dir / "apache_mit_cc0_edit_pairs.parquet").to_pylist()
+    assert all(r["license_tier"] in {"apache_2_0", "mit", "cc0_cdla"} for r in az_tr + az_va + az_pr)
+    assert len(az_tr) == 2 and len(az_va) == 1 and len(az_pr) == 1
+

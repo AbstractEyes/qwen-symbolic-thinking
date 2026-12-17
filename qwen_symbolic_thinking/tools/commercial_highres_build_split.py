@@ -151,12 +151,19 @@ def build_from_jsonl_files(
     assert not ((train_ids | val_ids) & probe_ids), "held-out probe overlap!"
 
     zero_attr_train = [r for r in train_rows if r.get("license_tier") in ZERO_ATTRIBUTION_TIERS]
+    zero_attr_val = [r for r in val_rows if r.get("license_tier") in ZERO_ATTRIBUTION_TIERS]
     edit_pairs = _build_edit_pairs_records(all_rows)
+    zero_attr_pairs = [p for p in edit_pairs if p.get("license_tier") in ZERO_ATTRIBUTION_TIERS]
+    assert all(r.get("license_tier") in ZERO_ATTRIBUTION_TIERS for r in zero_attr_train)
+    assert all(r.get("license_tier") in ZERO_ATTRIBUTION_TIERS for r in zero_attr_val)
+    assert all(p.get("license_tier") in ZERO_ATTRIBUTION_TIERS for p in zero_attr_pairs)
 
     os.makedirs(out_dir, exist_ok=True)
     p_train = os.path.join(out_dir, "train_rows.parquet")
     p_val = os.path.join(out_dir, "val_rows.parquet")
     p_zero = os.path.join(out_dir, "apache_mit_cc0_train_rows.parquet")
+    p_zero_val = os.path.join(out_dir, "apache_mit_cc0_val_rows.parquet")
+    p_zero_pairs = os.path.join(out_dir, "apache_mit_cc0_edit_pairs.parquet")
     p_pairs = os.path.join(out_dir, "edit_pairs.parquet")
 
     def _write_pq(recs: list[dict[str, Any]], path: str, *, use_row_conv: bool = True) -> None:
@@ -169,6 +176,8 @@ def build_from_jsonl_files(
     _write_pq(train_rows, p_train)
     _write_pq(val_rows, p_val)
     _write_pq(zero_attr_train, p_zero)
+    _write_pq(zero_attr_val, p_zero_val)
+    _write_pq(zero_attr_pairs, p_zero_pairs, use_row_conv=False)
     _write_pq(edit_pairs, p_pairs, use_row_conv=False)
 
     val_by_ds: dict[str, list[str]] = collections.defaultdict(list)
@@ -192,7 +201,7 @@ def build_from_jsonl_files(
         format_multi_domain_audit_markdown(overall_audit, title="Commercial-Clean High-Res + 3D-Edit Unified Audit (Lucia 9B v1.2)"),
         "",
         f"- **Complete Counterfactual Edit Pairs (`edit_pairs.parquet`):** `{len(edit_pairs):,}`",
-        f"- **Zero-Attribution (`Apache-2.0 / MIT / CC0-CDLA`) Train Rows:** `{len(zero_attr_train):,}`",
+        f"- **Zero-Attribution (`Apache-2.0 / MIT / CC0-CDLA`) Train Rows:** `{len(zero_attr_train):,}` | Val Rows: `{len(zero_attr_val):,}` | Edit Pairs: `{len(zero_attr_pairs):,}`",
         "",
         _format_per_dataset_summary_table(all_rows, per_ds_audit),
     ]
@@ -206,6 +215,8 @@ def build_from_jsonl_files(
         "train_kept": len(train_rows),
         "val_total": len(val_rows),
         "apache_mit_cc0_train_kept": len(zero_attr_train),
+        "apache_mit_cc0_val_total": len(zero_attr_val),
+        "apache_mit_cc0_edit_pairs": len(zero_attr_pairs),
         "complete_edit_pairs": len(edit_pairs),
         "train_val_overlap": 0,
         "pair_split_leakage": 0,
