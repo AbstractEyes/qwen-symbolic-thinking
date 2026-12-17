@@ -424,7 +424,7 @@ def build_commercial_highres_queue(
     batch: int = 64,
     depth_batch: int = 64,
     checkpoint_every: int = 1024,
-    needs: str = "0.1.86",
+    needs: str = "0.1.87",
 ) -> list[dict[str, Any]]:
     """Build the resumable 26-step `commercial_highres_v1` queue in highest-impact priority order.
 

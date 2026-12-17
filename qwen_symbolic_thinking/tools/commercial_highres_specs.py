@@ -1196,10 +1196,21 @@ def iter_omniedit_parquet(
             d_im0, d_b = d_open
             sw, sh = s_im0.size
             dw, dh = d_im0.size
-            if (sw, sh) != (dw, dh):
-                continue
             if not passes_resolution_gate(sw, sh, min_short_edge=spec["min_short_edge"], max_aspect=spec["max_aspect"]):
                 continue
+            if not passes_resolution_gate(dw, dh, min_short_edge=spec["min_short_edge"], max_aspect=spec["max_aspect"]):
+                continue
+            ar_s = sw / max(sh, 1)
+            ar_d = dw / max(dh, 1)
+            if abs(ar_s / max(ar_d, 1e-6) - 1.0) > 0.10:
+                continue
+            if (sw, sh) != (dw, dh):
+                tw, th = min(sw, dw), min(sh, dh)
+                if (sw, sh) != (tw, th):
+                    s_im0 = s_im0.resize((tw, th), Image.LANCZOS)
+                if (dw, dh) != (tw, th):
+                    d_im0 = d_im0.resize((tw, th), Image.LANCZOS)
+                sw, sh = tw, th
             diff_geom = compute_edit_diff_geometry(s_im0, d_im0)
             if diff_geom["diff_area_frac"] < float(min_diff_area):
                 continue

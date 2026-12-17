@@ -392,3 +392,30 @@ def test_apply_texture_stream_regression(monkeypatch, tmp_path):
     assert d_it["sample_id"] == "qwentex-Vase___Brass-dst"
     assert s_it["split"] == d_it["split"]
     assert s_it["metadata"]["edit_diff_geometry"]["is_localized_edit"] is True
+
+
+def test_omniedit_aspect_matched_multires_pair_alignment(tmp_path):
+    """Regression test for v0.1.87: OmniEdit addition/removal/swap pairs at 1152x768 vs 1600x1034 align cleanly."""
+    s_im, d_im = _edited_pair_images((1152, 768))
+    d_big = d_im.resize((1600, 1034), Image.LANCZOS)  # 3.1% aspect ratio diff, exact OmniEdit addition case
+    sb, db = io.BytesIO(), io.BytesIO()
+    s_im.save(sb, format="JPEG", quality=95)
+    d_big.save(db, format="JPEG", quality=95)
+
+    om_pq = tmp_path / "train-00000-of-00571.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "omni_edit_id": "task_obj_add_123", "task": "addition",
+                "src_img": {"bytes": sb.getvalue()}, "edited_img": {"bytes": db.getvalue()},
+                "edited_prompt_list": ["Add a crimson square in the center."],
+                "width": 1152, "height": 768, "sc_score_1": 9, "sc_score_2": 9, "pq_score": 9, "o_score": 9.0,
+            },
+        ]),
+        om_pq,
+    )
+    pairs = list(iter_omniedit_parquet("data/train-00000-of-00571.parquet", str(om_pq), max_side=None))
+    assert len(pairs) == 1
+    s_it, s_out, d_it, d_out = pairs[0]
+    assert s_out.size == d_out.size == (1152, 768)
+    assert s_it["metadata"]["edit_diff_geometry"]["is_localized_edit"] is True
