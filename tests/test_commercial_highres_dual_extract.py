@@ -1,0 +1,356 @@
+"""Offline unit tests for commercial_highres_v1 loaders, edit-diff geometry, split builder, queue DAG, and Colab notebook."""
+from __future__ import annotations
+
+import ast
+import io
+import json
+import tarfile
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from PIL import Image
+
+from qwen_symbolic_thinking import EXTRACTION_REPO, __version__
+from qwen_symbolic_thinking.tools.commercial_highres_build_split import build_from_jsonl_files
+from qwen_symbolic_thinking.tools.commercial_highres_dual_extract import (
+    build_chv1_pass1_prompt,
+    build_commercial_highres_queue,
+)
+from qwen_symbolic_thinking.tools.commercial_highres_specs import (
+    CHV1_DATASET_SPECS,
+    COMMERCIAL_CLEAN_TIERS,
+    PINNED_SHARDS,
+    SUPPORTED_CHV1_DATASETS,
+    build_apply_texture_triplet_specs,
+    compute_edit_diff_geometry,
+    is_commercial_license_name,
+    iter_abo_parquet,
+    iter_commoncatalog_parquet,
+    iter_fashionpedia_parquet,
+    iter_flickr2k_zip,
+    iter_nhr_edit_parquet,
+    iter_omniedit_parquet,
+    iter_openimages_bbox_parquet,
+    iter_pd12m_tar,
+    normalize_fashionpedia_objects,
+    normalize_openimages_objects,
+    passes_resolution_gate,
+)
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+
+def _img_bytes(size: tuple[int, int] = (1024, 1024), color: tuple[int, int, int] = (100, 120, 140), fmt: str = "JPEG") -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", size, color=color).save(buf, format=fmt)
+    return buf.getvalue()
+
+
+def _edited_pair_images(size: tuple[int, int] = (1024, 1024)) -> tuple[Image.Image, Image.Image]:
+    src = Image.new("RGB", size, color=(80, 90, 100))
+    dst = src.copy()
+    # Localized central 25% edit patch (exact red square)
+    w, h = size
+    for x in range(w // 4, (3 * w) // 4):
+        for y in range(h // 4, (3 * h) // 4):
+            dst.putpixel((x, y), (220, 40, 40))
+    return src, dst
+
+
+def test_commercial_license_and_resolution_gates():
+    assert is_commercial_license_name("Attribution License")
+    assert is_commercial_license_name("CC BY 4.0")
+    assert not is_commercial_license_name("Attribution-NonCommercial License")
+    assert not is_commercial_license_name("CC BY-NC-SA 4.0")
+    assert not is_commercial_license_name("CC BY-ND 2.0")
+
+    assert passes_resolution_gate(1024, 1024, min_short_edge=1024)
+    assert not passes_resolution_gate(1024, 768, min_short_edge=1024)
+    assert passes_resolution_gate(1024, 768, min_short_edge=768)
+    assert not passes_resolution_gate(3000, 1024, min_short_edge=1024, max_aspect=2.2)
+
+    # Every registered dataset must be commercial-clean
+    assert set(SUPPORTED_CHV1_DATASETS) == set(CHV1_DATASET_SPECS.keys())
+    for ds, sp in CHV1_DATASET_SPECS.items():
+        assert sp["license_tier"] in COMMERCIAL_CLEAN_TIERS, ds
+
+
+def test_edit_diff_geometry_localized_and_depth_delta():
+    src, dst = _edited_pair_images((512, 512))
+    d_src = np.full((64, 64), 0.3, dtype=np.float32)
+    d_dst = d_src.copy()
+    d_dst[16:48, 16:48] = 0.85
+
+    g = compute_edit_diff_geometry(src, dst, depth_src=d_src, depth_dst=d_dst)
+    assert g["same_size"] is True
+    assert 0.20 <= g["diff_area_frac"] <= 0.30
+    assert g["is_localized_edit"] is True
+    assert g["scale_band"] in ("medium", "large")
+    assert g["bg_stability_l1"] < 0.01
+    assert g["depth_delta_in_mask"] > 0.45
+    assert g["depth_delta_out_mask"] < 0.05
+
+    # No-op edit returns tiny_or_noop
+    g0 = compute_edit_diff_geometry(src, src)
+    assert g0["diff_area_frac"] == 0.0
+    assert g0["scale_band"] == "tiny_or_noop"
+    assert g0["is_localized_edit"] is False
+
+
+def test_commoncatalog_and_abo_and_flickr2k_and_pd12m_loaders(tmp_path):
+    # 1. CommonCatalog CC-BY (1 valid, 1 NC rejected, 1 minor rejected, 1 low-res rejected)
+    cc_pq = tmp_path / "cc.parquet"
+    good_b = _img_bytes((1024, 1024))
+    small_b = _img_bytes((512, 512))
+    pq.write_table(
+        pa.Table.from_pylist([
+            {"photoid": 101, "width": 1024, "height": 1024, "licensename": "Attribution License", "blip2_caption": "a stone bridge over a quiet river", "title": "Bridge", "usertags": "river", "description": "", "status": "success", "sha256": "abc101", "jpg": good_b},
+            {"photoid": 102, "width": 1024, "height": 1024, "licensename": "Attribution-NonCommercial License", "blip2_caption": "red chair", "title": "", "usertags": "", "description": "", "status": "success", "sha256": "abc102", "jpg": good_b},
+            {"photoid": 103, "width": 1024, "height": 1024, "licensename": "Attribution License", "blip2_caption": "a young child playing", "title": "", "usertags": "", "description": "", "status": "success", "sha256": "abc103", "jpg": good_b},
+            {"photoid": 104, "width": 512, "height": 512, "licensename": "Attribution License", "blip2_caption": "wooden bench", "title": "", "usertags": "", "description": "", "status": "success", "sha256": "abc104", "jpg": small_b},
+        ]),
+        cc_pq,
+    )
+    cc_out = list(iter_commoncatalog_parquet("0/least_dim_range=1024-2048/aspect_ratio_bucket=1-1/part.parquet", str(cc_pq), dataset="commoncatalog_sq"))
+    assert [it["sample_id"] for it, _ in cc_out] == ["ccby-101"]
+
+    # 2. ABO studio objects
+    abo_pq = tmp_path / "abo.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {"image": {"bytes": _img_bytes((1200, 1200))}, "image_id": "A001", "width": 1200, "height": 1200, "path": "a/A001.jpg"},
+            {"image": {"bytes": _img_bytes((600, 600))}, "image_id": "A002", "width": 600, "height": 600, "path": "a/A002.jpg"},
+        ]),
+        abo_pq,
+    )
+    abo_out = list(iter_abo_parquet("images_original/train-00000.parquet", str(abo_pq)))
+    assert [it["sample_id"] for it, _ in abo_out] == ["abo-A001"]
+
+    # 3. PD12M tar
+    pd_tar = tmp_path / "00155.tar"
+    with tarfile.open(pd_tar, "w") as tf:
+        for stem, sz, cap in [("001550001", (1024, 1280), "green moss on dark basalt rock"), ("001550002", (1024, 1024), "toddler on beach")]:
+            jb = _img_bytes(sz)
+            ti = tarfile.TarInfo(f"{stem}.jpg")
+            ti.size = len(jb)
+            tf.addfile(ti, io.BytesIO(jb))
+            tb = cap.encode("utf-8")
+            tt = tarfile.TarInfo(f"{stem}.txt")
+            tt.size = len(tb)
+            tf.addfile(tt, io.BytesIO(tb))
+    pd_out = list(iter_pd12m_tar("00155.tar", str(pd_tar)))
+    assert [it["sample_id"] for it, _ in pd_out] == ["pd12m-001550001"]
+    assert pd_out[0][0]["license_tier"] == "cc0_cdla"
+
+    # 4. Flickr2K zip
+    fl_zip = tmp_path / "Flickr2K.zip"
+    with zipfile.ZipFile(fl_zip, "w") as zf:
+        zf.writestr("Flickr2K_HR/000001.png", _img_bytes((1400, 1080), fmt="PNG"))
+        zf.writestr("Flickr2K_HR/000002.png", _img_bytes((640, 480), fmt="PNG"))
+    fl_out = list(iter_flickr2k_zip("Flickr2K.zip", str(fl_zip)))
+    assert [it["sample_id"] for it, _ in fl_out] == ["flickr2k-000001"]
+    assert fl_out[0][0]["license_tier"] == "apache_2_0"
+
+
+def test_openimages_and_fashionpedia_gt_box_loaders(tmp_path):
+    # OpenImages-bbox: 1 clean multi-object row, 1 minor-labeled row rejected
+    oi_pq = tmp_path / "validation-00000-of-00024.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "image": {"bytes": _img_bytes((1024, 768))},
+                "objects": [
+                    {"label": "Chair", "xmin": 0.1, "ymin": 0.2, "xmax": 0.45, "ymax": 0.8, "is_depiction": False},
+                    {"label": "Table", "xmin": 0.5, "ymin": 0.3, "xmax": 0.9, "ymax": 0.85, "is_depiction": False},
+                ],
+            },
+            {
+                "image": {"bytes": _img_bytes((1024, 768))},
+                "objects": [
+                    {"label": "Boy", "xmin": 0.1, "ymin": 0.2, "xmax": 0.5, "ymax": 0.9, "is_depiction": False},
+                    {"label": "Bicycle", "xmin": 0.4, "ymin": 0.4, "xmax": 0.9, "ymax": 0.9, "is_depiction": False},
+                ],
+            },
+        ]),
+        oi_pq,
+    )
+    oi_out = list(iter_openimages_bbox_parquet("data/validation-00000-of-00024.parquet", str(oi_pq)))
+    assert len(oi_out) == 1
+    assert oi_out[0][0]["split"] == "val"
+    assert oi_out[0][0]["metadata"]["gt_labels"] == ["Chair", "Table"]
+
+    # Fashionpedia
+    fp_pq = tmp_path / "val-00000.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "image_id": 555,
+                "image": {"bytes": _img_bytes((682, 1024))},
+                "width": 682,
+                "height": 1024,
+                "objects": {
+                    "bbox_id": [1, 2],
+                    "category": [4, 6],  # jacket, pants
+                    "bbox": [[100.0, 120.0, 500.0, 520.0], [150.0, 500.0, 480.0, 960.0]],
+                    "area": [160000, 151800],
+                },
+            }
+        ]),
+        fp_pq,
+    )
+    fp_out = list(iter_fashionpedia_parquet("data/val-00000-of-00001.parquet", str(fp_pq)))
+    assert len(fp_out) == 1
+    assert fp_out[0][0]["sample_id"] == "fashionpedia-555"
+    assert fp_out[0][0]["split"] == "val"
+    assert set(fp_out[0][0]["metadata"]["gt_labels"]) == {"jacket", "pants"}
+
+
+def test_nhr_edit_and_omniedit_and_apply_texture_loaders(tmp_path):
+    src_im, dst_im = _edited_pair_images((896, 1024))
+    sb, db = io.BytesIO(), io.BytesIO()
+    src_im.save(sb, format="PNG")
+    dst_im.save(db, format="PNG")
+    s_bytes, d_bytes = sb.getvalue(), db.getvalue()
+
+    # NHR-Edit: 1 clean localized pair, 1 no-op pair skipped
+    nhr_pq = tmp_path / "nhr.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "sample_id": 9001, "source_image": {"bytes": s_bytes}, "edited_image": {"bytes": d_bytes},
+                "edit_instruction": "Replace the wooden box with a red ceramic vase.", "category": "Change object",
+                "kind": "forward", "style": "photo", "original_prompt": "A studio table with a wooden box.",
+                "composite_group_id": 42, "img_width": 896, "img_height": 1024,
+            },
+            {
+                "sample_id": 9002, "source_image": {"bytes": s_bytes}, "edited_image": {"bytes": s_bytes},
+                "edit_instruction": "Add a red box", "category": "Add object",
+                "kind": "forward", "style": "photo", "original_prompt": "A studio table.",
+                "composite_group_id": 43, "img_width": 896, "img_height": 1024,
+            },
+        ]),
+        nhr_pq,
+    )
+    nhr_pairs = list(iter_nhr_edit_parquet("iitolstykh/NHR-Edit", "data-00000-of-00036.parquet", "p1s00", str(nhr_pq)))
+    assert len(nhr_pairs) == 1
+    s_it, _, d_it, _ = nhr_pairs[0]
+    assert s_it["sample_id"] == "nhredit-p1s00-9001-src"
+    assert d_it["sample_id"] == "nhredit-p1s00-9001-dst"
+    assert s_it["split"] == d_it["split"]
+    assert s_it["metadata"]["pair_id"] == d_it["metadata"]["pair_id"]
+    assert s_it["metadata"]["edit_diff_geometry"]["is_localized_edit"] is True
+
+    # OmniEdit: keeps swap o_score>=8, drops style and low o_score
+    om_pq = tmp_path / "train-00213-of-00571.parquet"
+    pq.write_table(
+        pa.Table.from_pylist([
+            {
+                "omni_edit_id": "swap_77", "task": "swap", "src_img": {"bytes": s_bytes}, "edited_img": {"bytes": d_bytes},
+                "edited_prompt_list": ["Swap the gray cube for a crimson vase."], "width": 896, "height": 1024,
+                "sc_score_1": 9, "sc_score_2": 9, "pq_score": 9, "o_score": 9.1,
+            },
+            {
+                "omni_edit_id": "style_88", "task": "style", "src_img": {"bytes": s_bytes}, "edited_img": {"bytes": d_bytes},
+                "edited_prompt_list": ["Turn into oil painting."], "width": 896, "height": 1024,
+                "sc_score_1": 9, "sc_score_2": 9, "pq_score": 9, "o_score": 9.5,
+            },
+            {
+                "omni_edit_id": "swap_low", "task": "swap", "src_img": {"bytes": s_bytes}, "edited_img": {"bytes": d_bytes},
+                "edited_prompt_list": ["Swap cup."], "width": 896, "height": 1024,
+                "sc_score_1": 5, "sc_score_2": 5, "pq_score": 6, "o_score": 5.5,
+            },
+        ]),
+        om_pq,
+    )
+    om_pairs = list(iter_omniedit_parquet("data/train-00213-of-00571.parquet", str(om_pq)))
+    assert len(om_pairs) == 1
+    assert om_pairs[0][0]["sample_id"] == "omniedit-swap_77-src"
+    assert om_pairs[0][2]["sample_id"] == "omniedit-swap_77-dst"
+
+    # Apply texture triplet matcher
+    trips = build_apply_texture_triplet_specs([
+        "dataset/control_object/Vase___Brushed_Brass.png",
+        "dataset/control_texture/Vase___Brushed_Brass.png",
+        "dataset/output/Vase___Brushed_Brass.png",
+        "dataset/output/Vase___Brushed_Brass.txt",
+    ])
+    assert len(trips) == 1
+    assert "Brushed Brass" in trips[0]["edit_instruction"]
+    assert "Vase" in trips[0]["edit_instruction"]
+
+
+def test_commercial_split_builder_joins_edit_pairs_and_rejects_nc(tmp_path):
+    jpath = tmp_path / "rows.jsonl"
+    base_row = {
+        "source": "nhr_edit",
+        "dataset": "nhr_edit",
+        "upstream_split": "train",
+        "group": "edit_3d",
+        "depth": "deep",
+        "photo_only": False,
+        "text": "see: A sunlit table.\ncaption: A sunlit oak table.\nprompt: photo of sunlit oak table",
+        "thoughts": [],
+        "wordings": {"caption": "A sunlit oak table.", "prompt": "photo of sunlit oak table", "tags": "table, oak"},
+        "questions": [],
+        "rejected": None,
+        "image": {"kind": "hf_parquet"},
+        "geometry": {"composition": {"width": 1024, "height": 1024}},
+        "quality_audit": {},
+        "license": "Apache-2.0",
+        "license_tier": "apache_2_0",
+    }
+    rows = [
+        {**base_row, "sample_id": "nhredit-p1-1-src", "source_id": "p1/1/src", "split": "train", "metadata": {"pair_id": "nhredit-p1-1", "pair_role": "source", "edit_instruction": "Add red apple.", "edit_diff_geometry": {"diff_area_frac": 0.12}}},
+        {**base_row, "sample_id": "nhredit-p1-1-dst", "source_id": "p1/1/dst", "split": "train", "metadata": {"pair_id": "nhredit-p1-1", "pair_role": "edited", "edit_instruction": "Add red apple.", "edit_diff_geometry": {"diff_area_frac": 0.12}}},
+        {**base_row, "sample_id": "ccby-999", "dataset": "commoncatalog_sq", "source": "commoncatalog_sq", "source_id": "999", "split": "val", "license_tier": "cc_by", "metadata": {}},
+    ]
+    jpath.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "split_out"
+    res = build_from_jsonl_files([str(jpath)], out_dir=str(out_dir))
+    assert res["train_kept"] == 2
+    assert res["val_total"] == 1
+    assert res["apache_mit_cc0_train_kept"] == 2
+    assert res["complete_edit_pairs"] == 1
+    assert res["pair_split_leakage"] == 0
+    pairs_tbl = pq.read_table(out_dir / "edit_pairs.parquet").to_pylist()
+    assert len(pairs_tbl) == 1
+    assert pairs_tbl[0]["pair_id"] == "nhredit-p1-1"
+    assert pairs_tbl[0]["edit_instruction"] == "Add red apple."
+
+    # NC row must hard-fail!
+    bad_j = tmp_path / "bad.jsonl"
+    bad_j.write_text(json.dumps({**base_row, "sample_id": "ffhq-1", "source_id": "1", "split": "train", "license_tier": "non_commercial", "metadata": {}}) + "\n")
+    with pytest.raises(AssertionError, match="non-commercial"):
+        build_from_jsonl_files([str(bad_j)], out_dir=str(tmp_path / "bad_out"))
+
+
+def test_commercial_queue_dag_and_colab_notebook_syntax():
+    specs = build_commercial_highres_queue()
+    names = [s["name"] for s in specs]
+    assert len(names) == len(set(names)), "duplicate queue step names"
+    assert names[0] == "CHV1_smoke_nhr_32"
+    assert names[-1] == "BuildCommercialHighResSplit_v1"
+    assert all(s["needs"] == __version__ for s in specs)
+    for s in specs[:-1]:
+        assert s["tool"]["module"] == "commercial_highres_dual_extract"
+        assert s["tool"]["args"]["out_repo"] == EXTRACTION_REPO
+        assert s["tool"]["args"]["repo_type"] == "dataset"
+        assert build_chv1_pass1_prompt(s["tool"]["args"]["dataset"])
+    assert set(specs[-1]["waits_for_runs"]) == set(names[:-1])
+
+    # Verify notebook exists, targets v0.1.85 + dataset repo, and every code cell compiles cleanly
+    nb_path = REPO_ROOT / "notebooks" / "commercial_highres_dual_lucia_v12_9b.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    all_src = "\n".join("".join(c.get("source") or []) for c in nb["cells"])
+    assert f"qwen-symbolic-thinking@v{__version__}" in all_src
+    assert 'LANE = "commercial_highres_v1"' in all_src
+    assert "EXTRACTION_REPO" in all_src
+    assert 'QUEUE_REPO_TYPE = "dataset"' in all_src
+    for idx, cell in enumerate(nb["cells"]):
+        if cell.get("cell_type") == "code":
+            ast.parse("".join(cell.get("source") or []), filename=f"cell_{idx}")
