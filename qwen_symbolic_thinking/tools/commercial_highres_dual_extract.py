@@ -55,6 +55,8 @@ from .commercial_highres_specs import (
     OPENIMAGES_BBOX_REPO,
     PD12M_REPO,
     PINNED_SHARDS,
+    QWEN_DEEPFASHION_REPO,
+    QWEN_SYNTH_CHARS_REPO,
     SUPPORTED_CHV1_DATASETS,
     build_apply_texture_triplet_specs,
     compute_edit_diff_geometry,
@@ -66,6 +68,7 @@ from .commercial_highres_specs import (
     iter_omniedit_parquet,
     iter_openimages_bbox_parquet,
     iter_pd12m_tar,
+    iter_qwen_fused_parquet,
 )
 from .multi_domain_dual_extract import (
     _load_resumed_hub_chunks,
@@ -127,7 +130,7 @@ CHV1_PASS1_PROMPTS: dict[str, str] = {
 
 
 def build_chv1_pass1_prompt(dataset: str) -> str:
-    if dataset == "omniedit_humans_w3":
+    if dataset in ("omniedit_humans_w3", "qwen_deepfashion_fused", "qwen_synth_characters_fused"):
         return CHV1_PASS1_PROMPTS["omniedit_humans_w3"]
     if dataset in ("nhr_edit", "nhr_edit_w2", "omniedit_3d", "omniedit_w2"):
         return CHV1_PASS1_PROMPTS["edit_3d"]
@@ -352,6 +355,24 @@ def _iter_dataset_stream(
                 if do_rm:
                     _safe_unlink(lp)
 
+    elif dataset in ("qwen_deepfashion_fused", "qwen_synth_characters_fused"):
+        repo_id = QWEN_DEEPFASHION_REPO if dataset == "qwen_deepfashion_fused" else QWEN_SYNTH_CHARS_REPO
+        shards = slice_shard(PINNED_SHARDS[dataset], shard_idx=shard_idx, num_shards=num_shards)
+        for rf in shards:
+            lp, do_rm = _download_ephemeral(repo_id, rf, cache_dir, cleanup_after=cleanup_ephemeral)
+            try:
+                for it, im in iter_qwen_fused_parquet(
+                    rf, lp, dataset=dataset, max_side=max_side, resumed_ids=skip
+                ):
+                    u = _gate_and_yield([(it, im)])
+                    if u is not None:
+                        yield u
+                    if limit is not None and emitted_units >= int(limit):
+                        return
+            finally:
+                if do_rm:
+                    _safe_unlink(lp)
+
     elif dataset == "apply_texture_qwen":
         api = HfApi(token=hub.token())
         repo_fs = hub.with_retries(
@@ -449,18 +470,20 @@ def build_commercial_highres_queue(
     batch: int = 128,
     depth_batch: int = 128,
     checkpoint_every: int = 1024,
-    needs: str = "0.1.89",
+    needs: str = "0.1.90",
 ) -> list[dict[str, Any]]:
     """Build the resumable `commercial_highres_v1` queue in Apache/MIT/CC0 Human-First priority order.
 
     Order:
       0. `CHV1_smoke_nhr_32`       (completed live gate)
-      1. Pure Apache-2.0 / MIT / CC0-CDLA T2I Base (OmniEdit Human Anatomy Wave-3 FIRST -> OmniEdit
-         Wave-1/2 -> Flickr2K -> PD12M Modern Color-Gated -> Apply-Texture)
-         -> `BuildApacheBaseSplit_v1` (ships `apache_mit_cc0_{train,val,edit_pairs}.parquet` immediately!)
+      1. Pure Apache-2.0 / MIT / CC0-CDLA T2I Base:
+         - FAST single-pass `qwen_deepfashion_fused` (20k full-body adults, reuses Qwen3.5-4B + AnimeTIMM!)
+         - FAST single-pass `qwen_synth_characters_fused` (12k adult portraits, reuses Qwen3.5-4B + AnimeTIMM!)
+         - `omniedit_humans_w3` -> `omniedit_3d` / `omniedit_w2` -> `flickr2k` -> `pd12m_modern_w2` -> `apply_texture`
+         -> `BuildApacheBaseSplit_v1`
       2. Commercial-Clean CC-BY Finetune Expansion (`commoncatalog_sq/ar`, `openimages_bbox`, `abo`, `fashionpedia`)
-         -> `BuildCommercialHighResSplit_v1`
       3. Deferred Synthetic Edit Expansion (`nhr_edit_w2` — held for dedicated edit-mode training)
+         -> `BuildCommercialHighResSplit_v1`
     """
     base_args: dict[str, Any] = {
         "model_id": DEFAULT_MODEL,
@@ -530,7 +553,26 @@ def build_commercial_highres_queue(
             step_needs="0.1.85",
         ),
     ]
-    # TOP PRIORITY Wave-3: MIT OmniEdit Adult Human Anatomy Focus (+20,000 real-photo human anatomy imgs!)
+    # TOP PRIORITY Wave-3B/3C: Pure Apache-2.0 pre-audited human sets (FAST single-pass via Qwen3.5-4B + AnimeTIMM!)
+    for si in range(5):
+        apache_specs.append(
+            _spec(
+                f"CHV1_deepfashion_{si:02d}",
+                {"dataset": "qwen_deepfashion_fused", "shard_idx": si, "num_shards": 5, "limit": 4000},
+                waits=gate,
+                step_needs="0.1.90",
+            )
+        )
+    for si in range(3):
+        apache_specs.append(
+            _spec(
+                f"CHV1_synthchars_{si:02d}",
+                {"dataset": "qwen_synth_characters_fused", "shard_idx": si, "num_shards": 3, "limit": 4000},
+                waits=gate,
+                step_needs="0.1.90",
+            )
+        )
+    # Wave-3A: MIT OmniEdit Adult Human Anatomy Focus (real-photo human anatomy + 3D edits!)
     for si in range(5):
         apache_specs.append(
             _spec(
@@ -598,7 +640,7 @@ def build_commercial_highres_queue(
     specs.append({
         "name": "BuildApacheBaseSplit_v1",
         "kind": "tool",
-        "needs": "0.1.89",
+        "needs": "0.1.90",
         "waits_for_runs": apache_extract_names,
         "tool": {
             "module": "commercial_highres_build_split",
@@ -685,7 +727,7 @@ def build_commercial_highres_queue(
     specs.append({
         "name": "BuildCommercialHighResSplit_v1",
         "kind": "tool",
-        "needs": "0.1.89",
+        "needs": "0.1.90",
         "waits_for_runs": all_extract,
         "tool": {
             "module": "commercial_highres_build_split",
@@ -883,16 +925,28 @@ def run(
             d01, nrm = depth_results.get(sid, (None, None))
             geom_by_id[sid] = build_generic_geometry_summary(chunk_pics[sid], depth_01=d01, normals=nrm)
 
-        # Step B + C: Dual-Pass Plain Qwen3.5-9B + Lucia 9B v1.2
+        # Step B + C: Dual-Pass Plain Qwen3.5-9B + Lucia 9B v1.2 (or fast single-pass when Qwen3.5-4B + AnimeTIMM already exist!)
         for b0 in range(0, len(valid_items), batch):
             b_its = valid_items[b0 : b0 + batch]
             b_pics = [chunk_pics[it["sample_id"]] for it in b_its]
 
-            p1_convs = [[{"role": "user", "content": family.content(p1_prompt_txt, pic, mark)}] for pic in b_pics]
-            p1_texts, p1_lens = _gen_safe(p1_convs, b_pics, pass1_max_new_tokens, disable_adapter=True)
-            p1_tok_total += sum(p1_lens)
-            if new_done_n == 0 and all(t.startswith("<error ") for t in p1_texts):
-                raise RuntimeError(f"every Pass-1 text of the first batch failed: {p1_texts[0][:300]}")
+            prebuilt = [str(it.get("prebuilt_pass1_text") or "").strip() for it in b_its]
+            need_p1_idx = [i for i, txt in enumerate(prebuilt) if not txt]
+            if not need_p1_idx:
+                p1_texts = prebuilt
+                p1_lens = [0] * len(b_its)
+            else:
+                p1_texts = list(prebuilt)
+                p1_lens = [0] * len(b_its)
+                sub_pics = [b_pics[i] for i in need_p1_idx]
+                p1_convs = [[{"role": "user", "content": family.content(p1_prompt_txt, pic, mark)}] for pic in sub_pics]
+                sub_texts, sub_lens = _gen_safe(p1_convs, sub_pics, pass1_max_new_tokens, disable_adapter=True)
+                for idx_i, txt_i, len_i in zip(need_p1_idx, sub_texts, sub_lens):
+                    p1_texts[idx_i] = txt_i
+                    p1_lens[idx_i] = len_i
+                p1_tok_total += sum(p1_lens)
+                if new_done_n == 0 and all(t.startswith("<error ") for t in sub_texts):
+                    raise RuntimeError(f"every Pass-1 text of the first batch failed: {sub_texts[0][:300]}")
 
             b_depths = [depth_mode if depth_mode in ("simple", "medium", "deep") else "deep" for _ in b_its]
             p2_asks_and_helpers = [

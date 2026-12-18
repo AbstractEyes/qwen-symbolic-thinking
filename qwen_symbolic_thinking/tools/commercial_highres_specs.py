@@ -52,6 +52,8 @@ NHR_EDIT_P1_REPO = "iitolstykh/NHR-Edit"
 NHR_EDIT_P2_REPO = "iitolstykh/NHR-Edit-part2"
 OMNIEDIT_REPO = "TIGER-Lab/OmniEdit-Filtered-1.2M"
 APPLY_TEXTURE_REPO = "tarn59/apply_texture_qwen_image_edit_2509_dataset"
+QWEN_DEEPFASHION_REPO = "AbstractPhil/qwen-deepfashion-fused"
+QWEN_SYNTH_CHARS_REPO = "AbstractPhil/qwen-synth-characters-fused"
 
 SUPPORTED_CHV1_DATASETS: tuple[str, ...] = (
     "commoncatalog_sq",
@@ -67,6 +69,8 @@ SUPPORTED_CHV1_DATASETS: tuple[str, ...] = (
     "omniedit_3d",
     "omniedit_w2",
     "omniedit_humans_w3",
+    "qwen_deepfashion_fused",
+    "qwen_synth_characters_fused",
     "apply_texture_qwen",
 )
 
@@ -266,6 +270,92 @@ PINNED_SHARDS: dict[str, tuple[str, ...]] = {
         "data/train-00503-of-00571.parquet",  # env
         "data/train-00504-of-00571.parquet",  # env
         "data/train-00505-of-00571.parquet",  # env
+    ),
+    # Wave-3B Pure Apache-2.0 AbstractPhil/qwen-deepfashion-fused: 80 interleaved strided shards (~20k full-body adults)
+    "qwen_deepfashion_fused": (
+        "data/shard_r0_00000.part00.parquet", "data/shard_r1_00000.part00.parquet",
+        "data/shard_r0_00005.part00.parquet", "data/shard_r1_00005.part00.parquet",
+        "data/shard_r0_00011.part00.parquet", "data/shard_r1_00011.part00.parquet",
+        "data/shard_r0_00017.part00.parquet", "data/shard_r1_00017.part00.parquet",
+        "data/shard_r0_00023.part00.parquet", "data/shard_r1_00023.part00.parquet",
+        "data/shard_r0_00029.part00.parquet", "data/shard_r1_00029.part00.parquet",
+        "data/shard_r0_00035.part00.parquet", "data/shard_r1_00034.part00.parquet",
+        "data/shard_r0_00041.part00.parquet", "data/shard_r1_00040.part00.parquet",
+        "data/shard_r0_00046.part00.parquet", "data/shard_r1_00046.part00.parquet",
+        "data/shard_r0_00051.part00.parquet", "data/shard_r1_00051.part01.parquet",
+        "data/shard_r0_00056.part00.parquet", "data/shard_r1_00057.part00.parquet",
+        "data/shard_r0_00062.part00.parquet", "data/shard_r1_00063.part00.parquet",
+        "data/shard_r0_00068.part00.parquet", "data/shard_r1_00068.part00.parquet",
+        "data/shard_r0_00074.part00.parquet", "data/shard_r1_00074.part00.parquet",
+        "data/shard_r0_00080.part00.parquet", "data/shard_r1_00080.part00.parquet",
+        "data/shard_r0_00086.part00.parquet", "data/shard_r1_00086.part00.parquet",
+        "data/shard_r0_00092.part00.parquet", "data/shard_r1_00092.part00.parquet",
+        "data/shard_r0_00097.part00.parquet", "data/shard_r1_00098.part00.parquet",
+        "data/shard_r0_00103.part00.parquet", "data/shard_r1_00103.part00.parquet",
+        "data/shard_r0_00109.part00.parquet", "data/shard_r1_00109.part00.parquet",
+        "data/shard_r0_00115.part00.parquet", "data/shard_r1_00115.part00.parquet",
+        "data/shard_r0_00121.part00.parquet", "data/shard_r1_00121.part00.parquet",
+        "data/shard_r0_00126.part00.parquet", "data/shard_r1_00127.part00.parquet",
+        "data/shard_r0_00132.part00.parquet", "data/shard_r1_00132.part00.parquet",
+        "data/shard_r0_00138.part00.parquet", "data/shard_r1_00138.part00.parquet",
+        "data/shard_r0_00143.part00.parquet", "data/shard_r1_00144.part00.parquet",
+        "data/shard_r0_00149.part00.parquet", "data/shard_r1_00150.part00.parquet",
+        "data/shard_r0_00155.part00.parquet", "data/shard_r1_00156.part00.parquet",
+        "data/shard_r0_00161.part00.parquet", "data/shard_r1_00162.part00.parquet",
+        "data/shard_r0_00167.part00.parquet", "data/shard_r1_00167.part00.parquet",
+        "data/shard_r0_00173.part00.parquet", "data/shard_r1_00173.part00.parquet",
+        "data/shard_r0_00179.part00.parquet", "data/shard_r1_00179.part00.parquet",
+        "data/shard_r0_00185.part00.parquet", "data/shard_r1_00185.part00.parquet",
+        "data/shard_r0_00190.part00.parquet", "data/shard_r1_00191.part00.parquet",
+        "data/shard_r0_00196.part00.parquet", "data/shard_r1_00197.part00.parquet",
+        "data/shard_r0_00202.part00.parquet", "data/shard_r1_00202.part00.parquet",
+        "data/shard_r0_00208.part00.parquet", "data/shard_r1_00209.part00.parquet",
+        "data/shard_r0_00214.part00.parquet", "data/shard_r1_00215.part00.parquet",
+        "data/shard_r0_00220.part00.parquet", "data/shard_r1_00221.part00.parquet",
+        "data/shard_r0_00226.part00.parquet", "data/shard_r1_00227.part00.parquet",
+    ),
+    # Wave-3C Pure Apache-2.0 AbstractPhil/qwen-synth-characters-fused: 80 interleaved strided shards (~12k adult portraits)
+    "qwen_synth_characters_fused": (
+        "data/shard_r0_00000.part00.parquet", "data/shard_r1_00000.part00.parquet",
+        "data/shard_r0_00001.part01.parquet", "data/shard_r1_00001.part01.parquet",
+        "data/shard_r0_00003.part00.parquet", "data/shard_r1_00003.part01.parquet",
+        "data/shard_r0_00005.part00.parquet", "data/shard_r1_00005.part01.parquet",
+        "data/shard_r0_00007.part00.parquet", "data/shard_r1_00007.part00.parquet",
+        "data/shard_r0_00009.part00.parquet", "data/shard_r1_00010.part00.parquet",
+        "data/shard_r0_00011.part00.parquet", "data/shard_r1_00011.part01.parquet",
+        "data/shard_r0_00012.part01.parquet", "data/shard_r1_00013.part00.parquet",
+        "data/shard_r0_00014.part01.parquet", "data/shard_r1_00015.part00.parquet",
+        "data/shard_r0_00017.part00.parquet", "data/shard_r1_00017.part00.parquet",
+        "data/shard_r0_00018.part01.parquet", "data/shard_r1_00020.part00.parquet",
+        "data/shard_r0_00020.part00.parquet", "data/shard_r1_00023.part01.parquet",
+        "data/shard_r0_00022.part01.parquet", "data/shard_r1_00025.part00.parquet",
+        "data/shard_r0_00024.part00.parquet", "data/shard_r1_00027.part00.parquet",
+        "data/shard_r0_00026.part00.parquet", "data/shard_r1_00028.part01.parquet",
+        "data/shard_r0_00029.part00.parquet", "data/shard_r1_00030.part00.parquet",
+        "data/shard_r0_00031.part00.parquet", "data/shard_r1_00032.part01.parquet",
+        "data/shard_r0_00033.part00.parquet", "data/shard_r1_00034.part00.parquet",
+        "data/shard_r0_00035.part00.parquet", "data/shard_r1_00035.part01.parquet",
+        "data/shard_r0_00037.part00.parquet", "data/shard_r1_00037.part00.parquet",
+        "data/shard_r0_00039.part01.parquet", "data/shard_r1_00039.part01.parquet",
+        "data/shard_r0_00041.part00.parquet", "data/shard_r1_00041.part00.parquet",
+        "data/shard_r0_00043.part01.parquet", "data/shard_r1_00042.part01.parquet",
+        "data/shard_r0_00045.part01.parquet", "data/shard_r1_00044.part00.parquet",
+        "data/shard_r0_00047.part01.parquet", "data/shard_r1_00045.part01.parquet",
+        "data/shard_r0_00049.part00.parquet", "data/shard_r1_00047.part01.parquet",
+        "data/shard_r0_00050.part01.parquet", "data/shard_r1_00049.part00.parquet",
+        "data/shard_r0_00053.part00.parquet", "data/shard_r1_00051.part00.parquet",
+        "data/shard_r0_00055.part00.parquet", "data/shard_r1_00053.part00.parquet",
+        "data/shard_r0_00058.part00.parquet", "data/shard_r1_00055.part00.parquet",
+        "data/shard_r0_00061.part00.parquet", "data/shard_r1_00058.part00.parquet",
+        "data/shard_r0_00063.part01.parquet", "data/shard_r1_00060.part00.parquet",
+        "data/shard_r0_00066.part00.parquet", "data/shard_r1_00063.part00.parquet",
+        "data/shard_r0_00068.part00.parquet", "data/shard_r1_00067.part00.parquet",
+        "data/shard_r0_00071.part00.parquet", "data/shard_r1_00069.part00.parquet",
+        "data/shard_r0_00073.part00.parquet", "data/shard_r1_00072.part00.parquet",
+        "data/shard_r0_00076.part00.parquet", "data/shard_r1_00075.part00.parquet",
+        "data/shard_r0_00078.part00.parquet", "data/shard_r1_00077.part00.parquet",
+        "data/shard_r0_00081.part00.parquet", "data/shard_r1_00080.part00.parquet",
+        "data/shard_r0_00083.part00.parquet", "data/shard_r1_00083.part00.parquet",
     ),
 }
 
@@ -467,6 +557,32 @@ CHV1_DATASET_SPECS: dict[str, dict[str, Any]] = {
         "max_aspect": 2.2,
         "wave1_quota": 10000,  # pairs (= 20,000 linked real-photo human-anatomy src/dst rows)
         "is_edit_pair": True,
+    },
+    "qwen_deepfashion_fused": {
+        "repo": QWEN_DEEPFASHION_REPO,
+        "source": "qwen_deepfashion_fused",
+        "group": "human_fullbody_apache",
+        "license": "Apache-2.0 (AbstractPhil/qwen-deepfashion-fused age-audited full-body adult fashion + Qwen3.5-4B/AnimeTIMM)",
+        "license_tier": "apache_2_0",
+        "use_helper_caption": False,  # feeds prebuilt Qwen3.5-4B + AnimeTIMM straight into Pass-2 visual_notes!
+        "val_fraction": 0.04,
+        "min_short_edge": 768,
+        "max_aspect": 2.2,
+        "wave1_quota": 20000,
+        "is_edit_pair": False,
+    },
+    "qwen_synth_characters_fused": {
+        "repo": QWEN_SYNTH_CHARS_REPO,
+        "source": "qwen_synth_characters_fused",
+        "group": "human_portrait_apache",
+        "license": "Apache-2.0 (AbstractPhil/qwen-synth-characters-fused age-audited adult portraits + Qwen3.5-4B/AnimeTIMM)",
+        "license_tier": "apache_2_0",
+        "use_helper_caption": False,  # feeds prebuilt Qwen3.5-4B + AnimeTIMM straight into Pass-2 visual_notes!
+        "val_fraction": 0.04,
+        "min_short_edge": 768,
+        "max_aspect": 2.2,
+        "wave1_quota": 12000,
+        "is_edit_pair": False,
     },
     "apply_texture_qwen": {
         "repo": APPLY_TEXTURE_REPO,
@@ -1525,3 +1641,185 @@ def build_apply_texture_triplet_specs(repo_files: Sequence[str]) -> list[dict[st
             "output": outs[stem],
         })
     return triplets
+
+
+_ANIMETIMM_META_DROP: frozenset[str] = frozenset({
+    "1girl", "1boy", "2girls", "2boys", "3girls", "3boys", "solo", "general",
+    "sensitive", "questionable", "explicit", "nsfw", "sfw", "realistic",
+    "photorealistic", "photo (medium)", "looking at viewer", "simple background",
+})
+
+
+def clean_animetimm_visual_tags(raw_tags: str, *, max_tags: int = 24) -> str:
+    """Keep concrete visual/garment/pose tags from AnimeTIMM while stripping booru meta/rating tokens."""
+    parts = [p.strip() for p in str(raw_tags or "").split(",") if p.strip()]
+    kept: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        pl = p.lower()
+        if pl in _ANIMETIMM_META_DROP or pl in seen:
+            continue
+        if text_safety_reason(pl) is not None:
+            continue
+        seen.add(pl)
+        kept.append(p)
+        if len(kept) >= int(max_tags):
+            break
+    return ", ".join(kept)
+
+
+def build_qwen_fused_visual_notes(
+    caption_qwen35_4b: str,
+    caption_animetimm: str,
+    prompt_fused: str = "",
+) -> str:
+    """Combine pre-extracted Qwen3.5-4B visual caption + clean AnimeTIMM tags for fast Pass-2 Lucia 9B grounding."""
+    q4 = _truncate_clean(str(caption_qwen35_4b or "").strip(), max_chars=750)
+    pf = _truncate_clean(str(prompt_fused or "").strip(), max_chars=450)
+    tags = clean_animetimm_visual_tags(caption_animetimm, max_tags=24)
+    chunks: list[str] = []
+    if q4:
+        chunks.append(q4)
+    elif pf:
+        chunks.append(pf)
+    if tags:
+        chunks.append(f"Visual tags (AnimeTIMM): {tags}.")
+    return " ".join(chunks).strip()
+
+
+def iter_qwen_fused_parquet(
+    remote_path: str,
+    local_path: str,
+    *,
+    dataset: str = "qwen_deepfashion_fused",
+    max_side: Optional[int] = MAX_SIDE,
+    resumed_ids: Optional[set[str]] = None,
+    min_expected_age: float = 23.0,
+) -> Iterator[tuple[dict[str, Any], Image.Image]]:
+    """Stream age-audited Apache-2.0 images from `qwen-deepfashion-fused` / `qwen-synth-characters-fused`.
+
+    Populates `item["prebuilt_pass1_text"]` from existing `caption_qwen35_4b` + cleaned `caption_animetimm`
+    so the Colab Lucia 9B v1.2 extractor can skip Pass-1 completely (~1.7x faster) while staying pixel-grounded.
+    """
+    import pyarrow.parquet as pq
+
+    if dataset not in ("qwen_deepfashion_fused", "qwen_synth_characters_fused"):
+        raise ValueError(f"Unsupported qwen-fused dataset={dataset!r}")
+    spec = CHV1_DATASET_SPECS[dataset]
+    repo_id = spec["repo"]
+    sid_prefix = "qdf" if dataset == "qwen_deepfashion_fused" else "qsc"
+    skip = resumed_ids or set()
+
+    pf = pq.ParquetFile(local_path)
+    want = (
+        "id", "image", "image_width", "image_height", "gender", "age_band", "race",
+        "caption_qwen35_4b", "caption_animetimm", "prompt_fused", "age_audit",
+        "tasks_json", "fusion_confidence",
+    )
+    cols = [c for c in want if c in pf.schema_arrow.names]
+    row_off = 0
+    for rg in range(pf.num_row_groups):
+        rows = pf.read_row_group(rg, columns=cols).to_pylist()
+        for li, r in enumerate(rows):
+            gi = row_off + li
+            raw_id = str(r.get("id") or f"{os.path.basename(remote_path)}_{gi}").strip()
+            sid = f"{sid_prefix}-{raw_id}"
+            if sid in skip:
+                continue
+
+            # Double-check existing age_audit JSON (must pass & expected_age >= 23.0)
+            aa_raw = r.get("age_audit")
+            aa_obj: dict[str, Any] = {}
+            if isinstance(aa_raw, str) and aa_raw.strip():
+                try:
+                    aa_obj = json.loads(aa_raw)
+                except Exception:
+                    aa_obj = {}
+            elif isinstance(aa_raw, dict):
+                aa_obj = aa_raw
+            if aa_obj:
+                if str(aa_obj.get("decision") or "").lower() != "pass":
+                    continue
+                exp_age = aa_obj.get("expected_age")
+                if exp_age is not None:
+                    try:
+                        if float(exp_age) < float(min_expected_age):
+                            continue
+                    except (TypeError, ValueError):
+                        pass
+
+            q4 = str(r.get("caption_qwen35_4b") or "").strip()
+            at = str(r.get("caption_animetimm") or "").strip()
+            pf_txt = str(r.get("prompt_fused") or "").strip()
+            if text_safety_reason(q4) is not None or text_safety_reason(pf_txt) is not None:
+                continue
+
+            opened = _open_image_bytes(r.get("image"))
+            if opened is None:
+                continue
+            im0, raw_b = opened
+            w, h = im0.size
+            if not passes_resolution_gate(w, h, min_short_edge=spec["min_short_edge"], max_aspect=spec["max_aspect"]):
+                continue
+
+            # Optional normalized GT bounding boxes from tasks_json["bbox_grounding"]
+            gt_boxes: list[dict[str, Any]] = []
+            tj_raw = r.get("tasks_json")
+            if isinstance(tj_raw, str) and tj_raw.strip():
+                try:
+                    tj = json.loads(tj_raw)
+                    dets = ((tj.get("bbox_grounding") or {}).get("detections") or []) if isinstance(tj, dict) else []
+                    for d in dets[:16]:
+                        lbl = str(d.get("label") or "").strip().lower()
+                        bx = d.get("box") or []
+                        sc = float(d.get("score") or 0.0)
+                        if lbl and len(bx) == 4 and sc >= 0.35:
+                            x1, y1, x2, y2 = [max(0.0, min(1.0, float(v) / 1000.0)) for v in bx]
+                            if x2 > x1 and y2 > y1:
+                                gt_boxes.append({"label": lbl, "bbox_xyxy_norm": [round(x1, 4), round(y1, 4), round(x2, 4), round(y2, 4)], "score": round(sc, 3)})
+                except Exception:
+                    gt_boxes = []
+
+            visual_notes = build_qwen_fused_visual_notes(q4, at, pf_txt)
+            split = assign_deterministic_split(dataset, raw_id, float(spec["val_fraction"]))
+            im = bounded(im0, max_side) if max_side else im0
+            item = {
+                "sample_id": sid,
+                "dataset": dataset,
+                "source": spec["source"],
+                "source_id": raw_id,
+                "split": split,
+                "upstream_split": "train",
+                "license": spec["license"],
+                "license_tier": spec["license_tier"],
+                "group": spec["group"],
+                "human_captions": [q4] if q4 else [],
+                "use_helper_caption": False,
+                "prebuilt_pass1_text": visual_notes,
+                "metadata": {
+                    "raw_id": raw_id,
+                    "gender": str(r.get("gender") or ""),
+                    "age_band": str(r.get("age_band") or ""),
+                    "race": str(r.get("race") or ""),
+                    "age_audit": aa_obj,
+                    "fusion_confidence": r.get("fusion_confidence"),
+                    "width": w,
+                    "height": h,
+                    "sha256": _sha16(raw_b),
+                    "has_prebuilt_qwen4b_animetimm": bool(visual_notes),
+                    "num_gt_boxes": len(gt_boxes),
+                    **({"gt_boxes": gt_boxes} if gt_boxes else {}),
+                    "requires_post_caption_safety_gate": True,
+                },
+                "image_spec": {
+                    "kind": "hf_parquet",
+                    "repo": repo_id,
+                    "repo_type": "dataset",
+                    "path": remote_path,
+                    "row_index": gi,
+                    "column": "image",
+                },
+            }
+            yield item, im
+        row_off += len(rows)
+

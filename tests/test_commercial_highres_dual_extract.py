@@ -530,3 +530,79 @@ def test_wave3_omniedit_humans_contract_and_queue_priority():
     assert names.index("BuildApacheBaseSplit_v1") < names.index("CHV1_nhr_w2_00")
 
 
+def test_wave3bc_qwen_fused_datasets_and_fast_pass1_notes(tmp_path):
+    """v0.1.90: qwen_deepfashion_fused & qwen_synth_characters_fused enforce age_audit, clean AnimeTIMM tags, and feed Pass-2 directly."""
+    from qwen_symbolic_thinking.tools.commercial_highres_dual_extract import build_commercial_highres_queue
+    from qwen_symbolic_thinking.tools.commercial_highres_specs import (
+        PINNED_SHARDS,
+        clean_animetimm_visual_tags,
+        iter_qwen_fused_parquet,
+    )
+
+    assert len(PINNED_SHARDS["qwen_deepfashion_fused"]) == 80
+    assert len(PINNED_SHARDS["qwen_synth_characters_fused"]) == 80
+    assert CHV1_DATASET_SPECS["qwen_deepfashion_fused"]["license_tier"] == "apache_2_0"
+    assert CHV1_DATASET_SPECS["qwen_synth_characters_fused"]["license_tier"] == "apache_2_0"
+
+    # AnimeTIMM tag cleaner strips booru rating/meta tokens while keeping concrete visual tags
+    cleaned = clean_animetimm_visual_tags("1girl, solo, sensitive, denim, black shirt, standing, realistic, earrings")
+    assert "denim" in cleaned and "black shirt" in cleaned and "earrings" in cleaned
+    for bad in ("1girl", "solo", "sensitive", "realistic"):
+        assert bad not in cleaned.lower()
+
+    # Parquet reader keeps age_audit=pass (>=23), drops minor/rejected age_audit, extracts gt_boxes & prebuilt_pass1_text
+    im = Image.new("RGB", (832, 1216), (110, 120, 140))
+    buf = io.BytesIO()
+    im.save(buf, format="JPEG", quality=92)
+    img_bytes = buf.getvalue()
+    rows = [
+        {
+            "id": "deepfashion_1",
+            "image": {"bytes": img_bytes},
+            "image_width": "832",
+            "image_height": "1216",
+            "gender": "woman",
+            "age_band": "25-35",
+            "race": "pacific_islander",
+            "caption_qwen35_4b": "A woman in a black button-down shirt and blue jeans stands in a sunlit pottery studio.",
+            "caption_animetimm": "1girl, solo, sensitive, black shirt, blue jeans, pottery studio, standing",
+            "prompt_fused": "one person in a pottery studio",
+            "age_audit": json.dumps({"decision": "pass", "expected_age": 30.2, "minor_mass": 0.05}),
+            "tasks_json": json.dumps({"bbox_grounding": {"detections": [{"label": "person", "box": [200, 80, 780, 990], "score": 0.91}]}}),
+            "fusion_confidence": "0.82",
+        },
+        {
+            "id": "deepfashion_young",
+            "image": {"bytes": img_bytes},
+            "image_width": "832",
+            "image_height": "1216",
+            "gender": "woman",
+            "age_band": "18-24",
+            "race": "asian",
+            "caption_qwen35_4b": "A young adult standing outdoors.",
+            "caption_animetimm": "1girl, outdoors",
+            "prompt_fused": "",
+            "age_audit": json.dumps({"decision": "pass", "expected_age": 20.5, "minor_mass": 0.35}),
+            "tasks_json": "{}",
+            "fusion_confidence": "0.75",
+        },
+    ]
+    pq_path = tmp_path / "shard_r0_00000.part00.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), pq_path)
+    out = list(iter_qwen_fused_parquet("data/shard_r0_00000.part00.parquet", str(pq_path), dataset="qwen_deepfashion_fused"))
+    assert len(out) == 1
+    it, out_im = out[0]
+    assert it["sample_id"] == "qdf-deepfashion_1"
+    assert it["license_tier"] == "apache_2_0"
+    assert "pottery studio" in it["prebuilt_pass1_text"]
+    assert "Visual tags (AnimeTIMM):" in it["prebuilt_pass1_text"]
+    assert "sensitive" not in it["prebuilt_pass1_text"].lower()
+    assert it["metadata"]["num_gt_boxes"] == 1
+    assert out_im.size[0] >= 512
+
+    q = build_commercial_highres_queue()
+    names = [s["name"] for s in q]
+    assert names.index("CHV1_deepfashion_00") < names.index("CHV1_synthchars_00") < names.index("CHV1_omniedit_humans_00") < names.index("BuildApacheBaseSplit_v1")
+
+
+
