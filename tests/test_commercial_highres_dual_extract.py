@@ -499,3 +499,34 @@ def test_build_split_emits_pure_apache_val_and_edit_pairs(tmp_path):
     assert all(r["license_tier"] in {"apache_2_0", "mit", "cc0_cdla"} for r in az_tr + az_va + az_pr)
     assert len(az_tr) == 2 and len(az_va) == 1 and len(az_pr) == 1
 
+
+def test_wave3_omniedit_humans_contract_and_queue_priority():
+    """v0.1.89: omniedit_humans_w3 uses 20 disjoint MIT shards, prompt-only human anatomy gate, and precedes nhr_edit_w2."""
+    from qwen_symbolic_thinking.tools.commercial_highres_dual_extract import build_commercial_highres_queue
+    from qwen_symbolic_thinking.tools.commercial_highres_specs import (
+        PINNED_SHARDS,
+        passes_omniedit_human_anatomy_gate,
+    )
+
+    h_shards = set(PINNED_SHARDS["omniedit_humans_w3"])
+    assert len(h_shards) == 20
+    assert h_shards.isdisjoint(set(PINNED_SHARDS["omniedit_3d"]))
+    assert h_shards.isdisjoint(set(PINNED_SHARDS["omniedit_w2"]))
+    assert CHV1_DATASET_SPECS["omniedit_humans_w3"]["license_tier"] == "mit"
+
+    # Prompt-only adult human anatomy gate accepts adult humans/portraits/clothing, rejects objects/minors/anime
+    assert passes_omniedit_human_anatomy_gate("make the man smile") is True
+    assert passes_omniedit_human_anatomy_gate("Replace the baker wearing apron with chef") is True
+    assert passes_omniedit_human_anatomy_gate("Add black suit to the woman") is True
+    assert passes_omniedit_human_anatomy_gate("Remove laundry basket") is False
+    assert passes_omniedit_human_anatomy_gate("Add large moon over the village") is False
+    assert passes_omniedit_human_anatomy_gate("Make the anime girl smile") is False
+    assert passes_omniedit_human_anatomy_gate("Add a hat to the child") is False
+
+    # Queue priority: omniedit_humans_w3 runs BEFORE BuildApacheBaseSplit_v1, while nhr_edit_w2 is deferred to tail
+    q = build_commercial_highres_queue()
+    names = [s["name"] for s in q]
+    assert names.index("CHV1_omniedit_humans_00") < names.index("BuildApacheBaseSplit_v1")
+    assert names.index("BuildApacheBaseSplit_v1") < names.index("CHV1_nhr_w2_00")
+
+

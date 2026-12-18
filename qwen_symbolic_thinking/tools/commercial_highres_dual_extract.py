@@ -110,6 +110,13 @@ CHV1_PASS1_PROMPTS: dict[str, str] = {
         "(3) lighting direction, time of day, weather/atmosphere, and cast shadows. "
         "Never refer to any edit, change, before/after state, or prompt; describe only what is visibly present right now."
     ),
+    "omniedit_humans_w3": (
+        "Describe this photograph of people in concrete, factual visual detail (4 to 6 sentences) as a standalone photograph. "
+        "Be exact about: (1) each adult person's pose, body posture, arm/hand placement, finger gestures, gaze direction, "
+        "and facial expression; (2) hair color/style, garments, colors, textures, and held or worn objects; "
+        "(3) spatial arrangement (foreground, midground, background, left, center, right) and lighting/setting. "
+        "Never mention editing, before/after states, or unseen details; describe only what is visibly present right now."
+    ),
     "apply_texture_qwen": (
         "Describe this 3D object image in concrete, factual visual detail (4 to 6 sentences). "
         "Be exact about: (1) the exact 3D object shape, edges, contours, and camera angle; "
@@ -120,6 +127,8 @@ CHV1_PASS1_PROMPTS: dict[str, str] = {
 
 
 def build_chv1_pass1_prompt(dataset: str) -> str:
+    if dataset == "omniedit_humans_w3":
+        return CHV1_PASS1_PROMPTS["omniedit_humans_w3"]
     if dataset in ("nhr_edit", "nhr_edit_w2", "omniedit_3d", "omniedit_w2"):
         return CHV1_PASS1_PROMPTS["edit_3d"]
     return CHV1_PASS1_PROMPTS.get(dataset, CHV1_PASS1_PROMPTS["default"])
@@ -320,13 +329,19 @@ def _iter_dataset_stream(
                 if do_rm:
                     _safe_unlink(lp)
 
-    elif dataset in ("omniedit_3d", "omniedit_w2"):
+    elif dataset in ("omniedit_3d", "omniedit_w2", "omniedit_humans_w3"):
         shards = slice_shard(PINNED_SHARDS[dataset], shard_idx=shard_idx, num_shards=num_shards)
+        human_only = dataset == "omniedit_humans_w3"
         for rf in shards:
             lp, do_rm = _download_ephemeral(OMNIEDIT_REPO, rf, cache_dir, cleanup_after=cleanup_ephemeral)
             try:
                 for s_it, s_im, d_it, d_im in iter_omniedit_parquet(
-                    rf, lp, dataset=dataset, max_side=max_side, resumed_ids=skip
+                    rf,
+                    lp,
+                    dataset=dataset,
+                    max_side=max_side,
+                    resumed_ids=skip,
+                    human_anatomy_only=human_only,
                 ):
                     u = _gate_and_yield([(s_it, s_im), (d_it, d_im)])
                     if u is not None:
@@ -434,16 +449,18 @@ def build_commercial_highres_queue(
     batch: int = 128,
     depth_batch: int = 128,
     checkpoint_every: int = 1024,
-    needs: str = "0.1.88",
+    needs: str = "0.1.89",
 ) -> list[dict[str, Any]]:
-    """Build the resumable `commercial_highres_v1` queue in Apache-First priority order.
+    """Build the resumable `commercial_highres_v1` queue in Apache/MIT/CC0 Human-First priority order.
 
     Order:
-      0. `CHV1_smoke_nhr_32`       (16 NHR-Edit pairs = 32 rows; live ~60s gate)
-      1. Pure Apache-2.0 / MIT / CC0-CDLA Base (Wave-1 + Wave-2 = ~96.8k native high-res + 3D-edit imgs)
+      0. `CHV1_smoke_nhr_32`       (completed live gate)
+      1. Pure Apache-2.0 / MIT / CC0-CDLA T2I Base (OmniEdit Human Anatomy Wave-3 FIRST -> OmniEdit
+         Wave-1/2 -> Flickr2K -> PD12M Modern Color-Gated -> Apply-Texture)
          -> `BuildApacheBaseSplit_v1` (ships `apache_mit_cc0_{train,val,edit_pairs}.parquet` immediately!)
       2. Commercial-Clean CC-BY Finetune Expansion (`commoncatalog_sq/ar`, `openimages_bbox`, `abo`, `fashionpedia`)
-         -> `BuildCommercialHighResSplit_v1` (full commercial-clean assembly)
+         -> `BuildCommercialHighResSplit_v1`
+      3. Deferred Synthetic Edit Expansion (`nhr_edit_w2` — held for dedicated edit-mode training)
     """
     base_args: dict[str, Any] = {
         "model_id": DEFAULT_MODEL,
@@ -493,7 +510,7 @@ def build_commercial_highres_queue(
             {"dataset": "nhr_edit", "shard_idx": 0, "num_shards": 3, "offset": 0, "limit": 16},
             step_needs="0.1.85",
         ),
-        # Wave-1 Pure Apache-2.0 / MIT / CC0-CDLA
+        # Wave-1 completed runs (kept for deterministic done-marker continuity)
         _spec(
             "CHV1_nhr_edit_00",
             {"dataset": "nhr_edit", "shard_idx": 0, "num_shards": 3, "offset": 16, "limit": 1500},
@@ -513,6 +530,16 @@ def build_commercial_highres_queue(
             step_needs="0.1.85",
         ),
     ]
+    # TOP PRIORITY Wave-3: MIT OmniEdit Adult Human Anatomy Focus (+20,000 real-photo human anatomy imgs!)
+    for si in range(5):
+        apache_specs.append(
+            _spec(
+                f"CHV1_omniedit_humans_{si:02d}",
+                {"dataset": "omniedit_humans_w3", "shard_idx": si, "num_shards": 5, "limit": 2000},
+                waits=gate,
+                step_needs="0.1.89",
+            )
+        )
     for si in range(5):
         apache_specs.append(
             _spec(
@@ -520,6 +547,15 @@ def build_commercial_highres_queue(
                 {"dataset": "omniedit_3d", "shard_idx": si, "num_shards": 5, "limit": 1200},
                 waits=gate,
                 step_needs="0.1.87" if si < 3 else "0.1.85",
+            )
+        )
+    for si in range(5):
+        apache_specs.append(
+            _spec(
+                f"CHV1_omniedit_w2_{si:02d}",
+                {"dataset": "omniedit_w2", "shard_idx": si, "num_shards": 5, "limit": 1200},
+                waits=gate,
+                step_needs="0.1.88",
             )
         )
     apache_specs.append(
@@ -539,34 +575,6 @@ def build_commercial_highres_queue(
                 step_needs="0.1.85",
             )
         )
-    apache_specs.append(
-        _spec(
-            "CHV1_apply_texture_v2",
-            {"dataset": "apply_texture_qwen", "shard_idx": 0, "num_shards": 1},
-            waits=gate,
-            step_needs="0.1.86",
-        )
-    )
-
-    # Wave-2 Pure Apache-2.0 / MIT / CC0-CDLA Base Expansion (+58k modern high-res + 3D-edit imgs)
-    for si in range(6):
-        apache_specs.append(
-            _spec(
-                f"CHV1_nhr_w2_{si:02d}",
-                {"dataset": "nhr_edit_w2", "shard_idx": si, "num_shards": 6, "limit": 2000},
-                waits=gate,
-                step_needs="0.1.88",
-            )
-        )
-    for si in range(5):
-        apache_specs.append(
-            _spec(
-                f"CHV1_omniedit_w2_{si:02d}",
-                {"dataset": "omniedit_w2", "shard_idx": si, "num_shards": 5, "limit": 1200},
-                waits=gate,
-                step_needs="0.1.88",
-            )
-        )
     for si in range(4):
         apache_specs.append(
             _spec(
@@ -576,13 +584,21 @@ def build_commercial_highres_queue(
                 step_needs="0.1.88",
             )
         )
+    apache_specs.append(
+        _spec(
+            "CHV1_apply_texture_v2",
+            {"dataset": "apply_texture_qwen", "shard_idx": 0, "num_shards": 1},
+            waits=gate,
+            step_needs="0.1.86",
+        )
+    )
 
     apache_extract_names = [s["name"] for s in apache_specs]
     specs: list[dict[str, Any]] = list(apache_specs)
     specs.append({
         "name": "BuildApacheBaseSplit_v1",
         "kind": "tool",
-        "needs": "0.1.88",
+        "needs": "0.1.89",
         "waits_for_runs": apache_extract_names,
         "tool": {
             "module": "commercial_highres_build_split",
@@ -595,7 +611,7 @@ def build_commercial_highres_queue(
         },
     })
 
-    # Tier 2: Commercial-Clean CC-BY Finetune Expansion (after pure Apache base split ships)
+    # Tier 2: Commercial-Clean CC-BY Finetune Expansion (after pure Apache/MIT/CC0 base split ships)
     ccby_specs: list[dict[str, Any]] = []
     for si in range(2):
         ccby_specs.append(
@@ -652,11 +668,24 @@ def build_commercial_highres_queue(
         )
 
     specs.extend(ccby_specs)
-    all_extract = apache_extract_names + [s["name"] for s in ccby_specs]
+
+    # Tier 3 (Deferred Edit-Mode Synthetic Pairs): NHR-Edit Wave-2 held until after T2I base & CC-BY runs
+    nhr_w2_specs: list[dict[str, Any]] = [
+        _spec(
+            f"CHV1_nhr_w2_{si:02d}",
+            {"dataset": "nhr_edit_w2", "shard_idx": si, "num_shards": 6, "limit": 2000},
+            waits=gate,
+            step_needs="0.1.89",
+        )
+        for si in range(6)
+    ]
+    specs.extend(nhr_w2_specs)
+
+    all_extract = apache_extract_names + [s["name"] for s in ccby_specs] + [s["name"] for s in nhr_w2_specs]
     specs.append({
         "name": "BuildCommercialHighResSplit_v1",
         "kind": "tool",
-        "needs": "0.1.88",
+        "needs": "0.1.89",
         "waits_for_runs": all_extract,
         "tool": {
             "module": "commercial_highres_build_split",

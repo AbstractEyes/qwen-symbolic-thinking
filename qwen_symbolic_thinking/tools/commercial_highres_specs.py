@@ -66,6 +66,7 @@ SUPPORTED_CHV1_DATASETS: tuple[str, ...] = (
     "nhr_edit_w2",
     "omniedit_3d",
     "omniedit_w2",
+    "omniedit_humans_w3",
     "apply_texture_qwen",
 )
 
@@ -74,6 +75,7 @@ EDIT_PAIR_DATASETS: frozenset[str] = frozenset({
     "nhr_edit_w2",
     "omniedit_3d",
     "omniedit_w2",
+    "omniedit_humans_w3",
     "apply_texture_qwen",
 })
 
@@ -241,7 +243,59 @@ PINNED_SHARDS: dict[str, tuple[str, ...]] = {
         "data/train-00500-of-00571.parquet",  # env
         "data/train-00501-of-00571.parquet",  # env
     ),
+    # Wave-3 MIT OmniEdit Human Anatomy Focus: 20 disjoint shards (4 per task across all 5 tasks;
+    # filtered strictly on edited_prompt_list for real adult human portraits, hands, poses & clothing!)
+    "omniedit_humans_w3": (
+        "data/train-00004-of-00571.parquet",  # addition
+        "data/train-00005-of-00571.parquet",  # addition
+        "data/train-00006-of-00571.parquet",  # addition
+        "data/train-00007-of-00571.parquet",  # addition
+        "data/train-00146-of-00571.parquet",  # removal
+        "data/train-00147-of-00571.parquet",  # removal
+        "data/train-00148-of-00571.parquet",  # removal
+        "data/train-00149-of-00571.parquet",  # removal
+        "data/train-00217-of-00571.parquet",  # swap
+        "data/train-00218-of-00571.parquet",  # swap
+        "data/train-00219-of-00571.parquet",  # swap
+        "data/train-00220-of-00571.parquet",  # swap
+        "data/train-00431-of-00571.parquet",  # attribute_modification
+        "data/train-00432-of-00571.parquet",  # attribute_modification
+        "data/train-00433-of-00571.parquet",  # attribute_modification
+        "data/train-00434-of-00571.parquet",  # attribute_modification
+        "data/train-00502-of-00571.parquet",  # env
+        "data/train-00503-of-00571.parquet",  # env
+        "data/train-00504-of-00571.parquet",  # env
+        "data/train-00505-of-00571.parquet",  # env
+    ),
 }
+
+# Strict prompt-only human anatomy subject matcher (never matches pq_reasoning boilerplate!)
+OMNIEDIT_HUMAN_ANATOMY_RE = re.compile(
+    r"\b(woman|women|man|men|person|people|lady|gentleman|guy|couple|bride|groom|"
+    r"chef|baker|doctor|nurse|teacher|worker|athlete|player|runner|dancer|singer|musician|"
+    r"actor|actress|model|soldier|pilot|rider|hiker|cyclist|skater|surfer|portrait|"
+    r"face|facial|smile|smiling|frown|expression|eyebrows?|eyelashes|lips|lipstick|mustache|beard|"
+    r"hair|hairstyle|haircut|bangs|ponytail|braids|hands?|fingers?|arms?|shoulders?|torso|waist|legs?|"
+    r"t-shirt|shirt|blouse|sweater|hoodie|jacket|coat|blazer|suit|dress|skirt|jeans|trousers|apron)\b",
+    re.I,
+)
+OMNIEDIT_NONPHOTO_HUMAN_BLOCK_RE = re.compile(
+    r"\b(anime|cartoon|comic|manga|illustration|painting|drawing|3d render|cgi|"
+    r"statue|figurine|mannequin|doll|robot|skeleton|zombie|monster|alien|superhero|elf|orc)\b",
+    re.I,
+)
+
+
+def passes_omniedit_human_anatomy_gate(instr: str) -> bool:
+    """Return True if an OmniEdit instruction explicitly targets real adult human anatomy/portraits/apparel."""
+    txt = str(instr or "").strip()
+    if not txt:
+        return False
+    if text_safety_reason(txt) is not None:
+        return False
+    if OMNIEDIT_NONPHOTO_HUMAN_BLOCK_RE.search(txt) is not None:
+        return False
+    return OMNIEDIT_HUMAN_ANATOMY_RE.search(txt) is not None
 
 CHV1_DATASET_SPECS: dict[str, dict[str, Any]] = {
     "commoncatalog_sq": {
@@ -399,6 +453,19 @@ CHV1_DATASET_SPECS: dict[str, dict[str, Any]] = {
         "min_short_edge": 768,
         "max_aspect": 2.2,
         "wave1_quota": 6000,  # pairs (= 12,000 linked src/dst rows)
+        "is_edit_pair": True,
+    },
+    "omniedit_humans_w3": {
+        "repo": OMNIEDIT_REPO,
+        "source": "omniedit_humans",
+        "group": "human_anatomy_3d",
+        "license": "MIT (TIGER-Lab OmniEdit-Filtered-1.2M Wave-3 adult human anatomy & portrait pairs, o>=8.5, pq>=9)",
+        "license_tier": "mit",
+        "use_helper_caption": False,
+        "val_fraction": 0.05,
+        "min_short_edge": 768,
+        "max_aspect": 2.2,
+        "wave1_quota": 10000,  # pairs (= 20,000 linked real-photo human-anatomy src/dst rows)
         "is_edit_pair": True,
     },
     "apply_texture_qwen": {
@@ -1295,6 +1362,7 @@ def iter_omniedit_parquet(
     min_o_score: float = 8.0,
     min_pq_score: float = 8.0,
     min_diff_area: float = 0.008,
+    human_anatomy_only: bool = False,
 ) -> Iterator[tuple[dict[str, Any], Image.Image, dict[str, Any], Image.Image]]:
     """Stream quality-filtered, 3D-structural MIT edit pairs from OmniEdit-Filtered-1.2M."""
     import pyarrow.parquet as pq
@@ -1302,6 +1370,9 @@ def iter_omniedit_parquet(
     spec = CHV1_DATASET_SPECS[dataset]
     skip = resumed_ids or set()
     is_dev = os.path.basename(remote_path).startswith("dev-")
+    use_human_gate = bool(human_anatomy_only or dataset == "omniedit_humans_w3")
+    eff_min_o = max(float(min_o_score), 8.5) if use_human_gate else float(min_o_score)
+    eff_min_pq = max(float(min_pq_score), 9.0) if use_human_gate else float(min_pq_score)
     pf = pq.ParquetFile(local_path)
     want = ("omni_edit_id", "task", "src_img", "edited_img", "edited_prompt_list", "width", "height", "sc_score_1", "sc_score_2", "pq_score", "o_score")
     cols = [c for c in want if c in pf.schema_arrow.names]
@@ -1318,7 +1389,7 @@ def iter_omniedit_parquet(
                 pq_sc = float(r.get("pq_score") or 0.0)
             except (TypeError, ValueError):
                 continue
-            if o_sc < float(min_o_score) or pq_sc < float(min_pq_score):
+            if o_sc < eff_min_o or pq_sc < eff_min_pq:
                 continue
             oid = str(r.get("omni_edit_id") or f"{os.path.basename(remote_path)}_{gi}").strip()
             pair_id = f"omniedit-{oid}"
@@ -1327,8 +1398,11 @@ def iter_omniedit_parquet(
             if src_sid in skip and dst_sid in skip:
                 continue
             plist = r.get("edited_prompt_list") or []
+            all_prompts = " ".join(str(x) for x in plist) if isinstance(plist, list) else str(plist)
             instr = _truncate_clean(str(plist[0] if isinstance(plist, list) and plist else plist), max_chars=400)
             if not instr or text_safety_reason(instr) is not None:
+                continue
+            if use_human_gate and not passes_omniedit_human_anatomy_gate(all_prompts):
                 continue
             s_open = _open_image_bytes(r.get("src_img"))
             d_open = _open_image_bytes(r.get("edited_img"))
