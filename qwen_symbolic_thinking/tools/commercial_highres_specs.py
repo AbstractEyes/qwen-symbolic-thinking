@@ -54,6 +54,7 @@ OMNIEDIT_REPO = "TIGER-Lab/OmniEdit-Filtered-1.2M"
 APPLY_TEXTURE_REPO = "tarn59/apply_texture_qwen_image_edit_2509_dataset"
 QWEN_DEEPFASHION_REPO = "AbstractPhil/qwen-deepfashion-fused"
 QWEN_SYNTH_CHARS_REPO = "AbstractPhil/qwen-synth-characters-fused"
+SDXL_QWEN_PHASE0_REPO = "AbstractPhil/sdxl-qwen-phase0"
 
 SUPPORTED_CHV1_DATASETS: tuple[str, ...] = (
     "commoncatalog_sq",
@@ -71,6 +72,7 @@ SUPPORTED_CHV1_DATASETS: tuple[str, ...] = (
     "omniedit_humans_w3",
     "qwen_deepfashion_fused",
     "qwen_synth_characters_fused",
+    "sdxl_qwen_phase0",
     "apply_texture_qwen",
 )
 
@@ -357,6 +359,45 @@ PINNED_SHARDS: dict[str, tuple[str, ...]] = {
         "data/shard_r0_00081.part00.parquet", "data/shard_r1_00080.part00.parquet",
         "data/shard_r0_00083.part00.parquet", "data/shard_r1_00083.part00.parquet",
     ),
+    # Wave-3D Pure Apache-2.0 AbstractPhil/sdxl-qwen-phase0: 72 evenly-strided shards (~18.7k 1024px rows -> 15k clean)
+    "sdxl_qwen_phase0": (
+        "data/train-00000-of-00010.parquet", "data/train-00005-of-00010.parquet",
+        "data/train-00009-of-00010.parquet", "data/train-shard_0-050e3d21bbaf.parquet",
+        "data/train-shard_0-15dbd0eb1899.parquet", "data/train-shard_0-1caadb97add2.parquet",
+        "data/train-shard_0-343c3b34d12f.parquet", "data/train-shard_0-3f5f7351cb2f.parquet",
+        "data/train-shard_0-4c828e8241d9.parquet", "data/train-shard_0-4ff8f520e012.parquet",
+        "data/train-shard_0-5386e259017b.parquet", "data/train-shard_0-5a5c196d55d4.parquet",
+        "data/train-shard_0-5f97accfcc0b.parquet", "data/train-shard_0-7186e37411b2.parquet",
+        "data/train-shard_0-817c04aa1ded.parquet", "data/train-shard_0-91ee9aa6b116.parquet",
+        "data/train-shard_0-975b29478560.parquet", "data/train-shard_0-a3a1dd335182.parquet",
+        "data/train-shard_0-b2056f40807d.parquet", "data/train-shard_0-be73b8871681.parquet",
+        "data/train-shard_0-c7f293037007.parquet", "data/train-shard_0-cc4fa0d9e0aa.parquet",
+        "data/train-shard_0-d2f84c378041.parquet", "data/train-shard_0-de997dc58c84.parquet",
+        "data/train-shard_0-eacfba5a7b4c.parquet", "data/train-shard_1-08d43f03149d.parquet",
+        "data/train-shard_1-10ce509dd4cd.parquet", "data/train-shard_1-1b8defe3f420.parquet",
+        "data/train-shard_1-2898599d3363.parquet", "data/train-shard_1-30efc73104e3.parquet",
+        "data/train-shard_1-3835e7fba401.parquet", "data/train-shard_1-40aa06a23304.parquet",
+        "data/train-shard_1-4b355d424408.parquet", "data/train-shard_1-522eb23467b4.parquet",
+        "data/train-shard_1-58e1004162b8.parquet", "data/train-shard_1-61330bf385ab.parquet",
+        "data/train-shard_1-64d8954e7a0a.parquet", "data/train-shard_1-6c1c919c13d8.parquet",
+        "data/train-shard_1-7fea0e835d92.parquet", "data/train-shard_1-8d5e67ba6ac4.parquet",
+        "data/train-shard_1-9d7e98ea32d7.parquet", "data/train-shard_1-a331d3655943.parquet",
+        "data/train-shard_1-b1b65fdd3fbc.parquet", "data/train-shard_1-c6ddc12aa6a7.parquet",
+        "data/train-shard_1-d08d661102a1.parquet", "data/train-shard_1-e8d799f5fbe0.parquet",
+        "data/train-shard_1-f273633b758a.parquet", "data/train-shard_1-fb843b97f727.parquet",
+        "data/train-shard_2-0e979a7a3a68.parquet", "data/train-shard_2-17ed33906491.parquet",
+        "data/train-shard_2-26dccab6f42e.parquet", "data/train-shard_2-2ccdb4f2034e.parquet",
+        "data/train-shard_2-31bd5ecc6f3d.parquet", "data/train-shard_2-40a9531c969f.parquet",
+        "data/train-shard_2-4ae1dcf19f9b.parquet", "data/train-shard_2-565d06b65195.parquet",
+        "data/train-shard_2-64b9ccebdf9d.parquet", "data/train-shard_2-6f85e9a3dee8.parquet",
+        "data/train-shard_2-79c9a554d2d4.parquet", "data/train-shard_2-822469bcf06c.parquet",
+        "data/train-shard_2-865bb38aa8f8.parquet", "data/train-shard_2-9494ec4e5992.parquet",
+        "data/train-shard_2-a79be641d814.parquet", "data/train-shard_2-b152769d6aa3.parquet",
+        "data/train-shard_2-c4e23d0ef723.parquet", "data/train-shard_2-cd624ca108b7.parquet",
+        "data/train-shard_2-d95ac6331688.parquet", "data/train-shard_2-df5f9968b672.parquet",
+        "data/train-shard_2-e4dc66defa3f.parquet", "data/train-shard_2-e9a8218bad0f.parquet",
+        "data/train-shard_2-f5f673b08412.parquet", "data/train-shard_2-fb67b7b86bca.parquet",
+    ),
 }
 
 # Strict prompt-only human anatomy subject matcher (never matches pq_reasoning boilerplate!)
@@ -582,6 +623,19 @@ CHV1_DATASET_SPECS: dict[str, dict[str, Any]] = {
         "min_short_edge": 768,
         "max_aspect": 2.2,
         "wave1_quota": 12000,
+        "is_edit_pair": False,
+    },
+    "sdxl_qwen_phase0": {
+        "repo": SDXL_QWEN_PHASE0_REPO,
+        "source": "sdxl_qwen_phase0",
+        "group": "general_1024_apache",
+        "license": "Apache-2.0 (AbstractPhil/sdxl-qwen-phase0 native 1024px diverse scenes, Age-23+ & SFW gated)",
+        "license_tier": "apache_2_0",
+        "use_helper_caption": False,  # Pass-1 inspects pure 1024px pixels directly
+        "val_fraction": 0.04,
+        "min_short_edge": 768,
+        "max_aspect": 2.2,
+        "wave1_quota": 15000,
         "is_edit_pair": False,
     },
     "apply_texture_qwen": {
@@ -1822,4 +1876,83 @@ def iter_qwen_fused_parquet(
             }
             yield item, im
         row_off += len(rows)
+
+
+def iter_sdxl_qwen_phase0_parquet(
+    remote_path: str,
+    local_path: str,
+    *,
+    max_side: Optional[int] = MAX_SIDE,
+    resumed_ids: Optional[set[str]] = None,
+) -> Iterator[tuple[dict[str, Any], Image.Image]]:
+    """Stream native 1024px Apache-2.0 diverse scenes from `AbstractPhil/sdxl-qwen-phase0`.
+
+    Enforces caption safety pre-filtering + resolution gate and flags every row for
+    post-caption Lucia 9B Age-23+/SFW verification (`use_helper_caption=False` so Pass-1
+    inspects pure pixels). Skips reading `aleph_address` embeddings to keep memory low.
+    """
+    import pyarrow.parquet as pq
+
+    spec = CHV1_DATASET_SPECS["sdxl_qwen_phase0"]
+    stem = os.path.splitext(os.path.basename(remote_path))[0]
+    skip = resumed_ids or set()
+
+    pf = pq.ParquetFile(local_path)
+    cols = [c for c in ("image", "caption") if c in pf.schema_arrow.names]
+    row_off = 0
+    for rg in range(pf.num_row_groups):
+        rows = pf.read_row_group(rg, columns=cols).to_pylist()
+        for li, r in enumerate(rows):
+            gi = row_off + li
+            raw_id = f"{stem}_{gi}"
+            sid = f"sqp0-{raw_id}"
+            if sid in skip:
+                continue
+
+            cap = str(r.get("caption") or "").strip()
+            if cap and text_safety_reason(cap) is not None:
+                continue
+
+            opened = _open_image_bytes(r.get("image"))
+            if opened is None:
+                continue
+            im0, raw_b = opened
+            w, h = im0.size
+            if not passes_resolution_gate(w, h, min_short_edge=spec["min_short_edge"], max_aspect=spec["max_aspect"]):
+                continue
+
+            split = assign_deterministic_split("sdxl_qwen_phase0", raw_id, float(spec["val_fraction"]))
+            im = bounded(im0, max_side) if max_side else im0
+            item = {
+                "sample_id": sid,
+                "dataset": "sdxl_qwen_phase0",
+                "source": spec["source"],
+                "source_id": raw_id,
+                "split": split,
+                "upstream_split": "train",
+                "license": spec["license"],
+                "license_tier": spec["license_tier"],
+                "group": spec["group"],
+                "human_captions": [cap] if cap else [],
+                "use_helper_caption": False,
+                "metadata": {
+                    "raw_id": raw_id,
+                    "source_prompt": _truncate_clean(cap, max_chars=400) if cap else "",
+                    "width": w,
+                    "height": h,
+                    "sha256": _sha16(raw_b),
+                    "requires_post_caption_safety_gate": True,
+                },
+                "image_spec": {
+                    "kind": "hf_parquet",
+                    "repo": SDXL_QWEN_PHASE0_REPO,
+                    "repo_type": "dataset",
+                    "path": remote_path,
+                    "row_index": gi,
+                    "column": "image",
+                },
+            }
+            yield item, im
+        row_off += len(rows)
+
 

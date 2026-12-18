@@ -57,6 +57,7 @@ from .commercial_highres_specs import (
     PINNED_SHARDS,
     QWEN_DEEPFASHION_REPO,
     QWEN_SYNTH_CHARS_REPO,
+    SDXL_QWEN_PHASE0_REPO,
     SUPPORTED_CHV1_DATASETS,
     build_apply_texture_triplet_specs,
     compute_edit_diff_geometry,
@@ -69,6 +70,7 @@ from .commercial_highres_specs import (
     iter_openimages_bbox_parquet,
     iter_pd12m_tar,
     iter_qwen_fused_parquet,
+    iter_sdxl_qwen_phase0_parquet,
 )
 from .multi_domain_dual_extract import (
     _load_resumed_hub_chunks,
@@ -373,6 +375,23 @@ def _iter_dataset_stream(
                 if do_rm:
                     _safe_unlink(lp)
 
+    elif dataset == "sdxl_qwen_phase0":
+        shards = slice_shard(PINNED_SHARDS["sdxl_qwen_phase0"], shard_idx=shard_idx, num_shards=num_shards)
+        for rf in shards:
+            lp, do_rm = _download_ephemeral(SDXL_QWEN_PHASE0_REPO, rf, cache_dir, cleanup_after=cleanup_ephemeral)
+            try:
+                for it, im in iter_sdxl_qwen_phase0_parquet(
+                    rf, lp, max_side=max_side, resumed_ids=skip
+                ):
+                    u = _gate_and_yield([(it, im)])
+                    if u is not None:
+                        yield u
+                    if limit is not None and emitted_units >= int(limit):
+                        return
+            finally:
+                if do_rm:
+                    _safe_unlink(lp)
+
     elif dataset == "apply_texture_qwen":
         api = HfApi(token=hub.token())
         repo_fs = hub.with_retries(
@@ -470,19 +489,20 @@ def build_commercial_highres_queue(
     batch: int = 128,
     depth_batch: int = 128,
     checkpoint_every: int = 1024,
-    needs: str = "0.1.90",
+    needs: str = "0.1.91",
 ) -> list[dict[str, Any]]:
     """Build the resumable `commercial_highres_v1` queue in Apache/MIT/CC0 Human-First priority order.
 
     Order:
       0. `CHV1_smoke_nhr_32`       (completed live gate)
-      1. Pure Apache-2.0 / MIT / CC0-CDLA T2I Base:
+      1. Pure Apache-2.0 / MIT / CC0-CDLA T2I Base (ZERO NHR-Edit Wave-2 — halted!):
          - FAST single-pass `qwen_deepfashion_fused` (20k full-body adults, reuses Qwen3.5-4B + AnimeTIMM!)
          - FAST single-pass `qwen_synth_characters_fused` (12k adult portraits, reuses Qwen3.5-4B + AnimeTIMM!)
-         - `omniedit_humans_w3` -> `omniedit_3d` / `omniedit_w2` -> `flickr2k` -> `pd12m_modern_w2` -> `apply_texture`
+         - `omniedit_humans_w3` (adult human anatomy pairs)
+         - `sdxl_qwen_phase0` (15k native 1024px Apache-2.0 diverse scenes, Age-23+ & SFW gated)
+         - `omniedit_3d` / `omniedit_w2` -> `flickr2k` -> `pd12m_modern_w2` -> `apply_texture_v2`
          -> `BuildApacheBaseSplit_v1`
       2. Commercial-Clean CC-BY Finetune Expansion (`commoncatalog_sq/ar`, `openimages_bbox`, `abo`, `fashionpedia`)
-      3. Deferred Synthetic Edit Expansion (`nhr_edit_w2` — held for dedicated edit-mode training)
          -> `BuildCommercialHighResSplit_v1`
     """
     base_args: dict[str, Any] = {
@@ -527,13 +547,13 @@ def build_commercial_highres_queue(
 
     gate = ["CHV1_smoke_nhr_32"]
     apache_specs: list[dict[str, Any]] = [
-        # Gate 0: 16 NHR-Edit pairs = 32 rows from compact 3.6GB shard
+        # Gate 0: 16 NHR-Edit pairs = 32 rows (historical completed done-marker anchor)
         _spec(
             "CHV1_smoke_nhr_32",
             {"dataset": "nhr_edit", "shard_idx": 0, "num_shards": 3, "offset": 0, "limit": 16},
             step_needs="0.1.85",
         ),
-        # Wave-1 completed runs (kept for deterministic done-marker continuity)
+        # Wave-1 historical completed done-marker anchors (excluded from T2I base via --exclude-datasets)
         _spec(
             "CHV1_nhr_edit_00",
             {"dataset": "nhr_edit", "shard_idx": 0, "num_shards": 3, "offset": 16, "limit": 1500},
@@ -580,6 +600,16 @@ def build_commercial_highres_queue(
                 {"dataset": "omniedit_humans_w3", "shard_idx": si, "num_shards": 5, "limit": 2000},
                 waits=gate,
                 step_needs="0.1.89",
+            )
+        )
+    # Wave-3D: Pure Apache-2.0 native 1024px diverse general-domain scenes (sdxl-qwen-phase0)
+    for si in range(3):
+        apache_specs.append(
+            _spec(
+                f"CHV1_phase0_{si:02d}",
+                {"dataset": "sdxl_qwen_phase0", "shard_idx": si, "num_shards": 3, "limit": 5000},
+                waits=gate,
+                step_needs="0.1.91",
             )
         )
     for si in range(5):
@@ -640,7 +670,7 @@ def build_commercial_highres_queue(
     specs.append({
         "name": "BuildApacheBaseSplit_v1",
         "kind": "tool",
-        "needs": "0.1.90",
+        "needs": "0.1.91",
         "waits_for_runs": apache_extract_names,
         "tool": {
             "module": "commercial_highres_build_split",
@@ -711,23 +741,11 @@ def build_commercial_highres_queue(
 
     specs.extend(ccby_specs)
 
-    # Tier 3 (Deferred Edit-Mode Synthetic Pairs): NHR-Edit Wave-2 held until after T2I base & CC-BY runs
-    nhr_w2_specs: list[dict[str, Any]] = [
-        _spec(
-            f"CHV1_nhr_w2_{si:02d}",
-            {"dataset": "nhr_edit_w2", "shard_idx": si, "num_shards": 6, "limit": 2000},
-            waits=gate,
-            step_needs="0.1.89",
-        )
-        for si in range(6)
-    ]
-    specs.extend(nhr_w2_specs)
-
-    all_extract = apache_extract_names + [s["name"] for s in ccby_specs] + [s["name"] for s in nhr_w2_specs]
+    all_extract = apache_extract_names + [s["name"] for s in ccby_specs]
     specs.append({
         "name": "BuildCommercialHighResSplit_v1",
         "kind": "tool",
-        "needs": "0.1.90",
+        "needs": "0.1.91",
         "waits_for_runs": all_extract,
         "tool": {
             "module": "commercial_highres_build_split",

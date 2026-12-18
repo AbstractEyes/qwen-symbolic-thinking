@@ -523,11 +523,11 @@ def test_wave3_omniedit_humans_contract_and_queue_priority():
     assert passes_omniedit_human_anatomy_gate("Make the anime girl smile") is False
     assert passes_omniedit_human_anatomy_gate("Add a hat to the child") is False
 
-    # Queue priority: omniedit_humans_w3 runs BEFORE BuildApacheBaseSplit_v1, while nhr_edit_w2 is deferred to tail
+    # Queue priority: omniedit_humans_w3 runs BEFORE BuildApacheBaseSplit_v1, and nhr_edit_w2 is completely halted/removed
     q = build_commercial_highres_queue()
     names = [s["name"] for s in q]
     assert names.index("CHV1_omniedit_humans_00") < names.index("BuildApacheBaseSplit_v1")
-    assert names.index("BuildApacheBaseSplit_v1") < names.index("CHV1_nhr_w2_00")
+    assert all(not n.startswith("CHV1_nhr_w2_") for n in names)
 
 
 def test_wave3bc_qwen_fused_datasets_and_fast_pass1_notes(tmp_path):
@@ -603,6 +603,44 @@ def test_wave3bc_qwen_fused_datasets_and_fast_pass1_notes(tmp_path):
     q = build_commercial_highres_queue()
     names = [s["name"] for s in q]
     assert names.index("CHV1_deepfashion_00") < names.index("CHV1_synthchars_00") < names.index("CHV1_omniedit_humans_00") < names.index("BuildApacheBaseSplit_v1")
+
+
+def test_wave3d_sdxl_qwen_phase0_and_nhr_halted(tmp_path):
+    """v0.1.91: sdxl_qwen_phase0 adds 72 Apache-2.0 1024px shards with Age-23+ safety gating; nhr_edit_w2 is completely halted."""
+    from qwen_symbolic_thinking.tools.commercial_highres_dual_extract import build_commercial_highres_queue
+    from qwen_symbolic_thinking.tools.commercial_highres_specs import (
+        PINNED_SHARDS,
+        iter_sdxl_qwen_phase0_parquet,
+    )
+
+    assert len(PINNED_SHARDS["sdxl_qwen_phase0"]) == 72
+    assert len(set(PINNED_SHARDS["sdxl_qwen_phase0"])) == 72
+    assert CHV1_DATASET_SPECS["sdxl_qwen_phase0"]["license_tier"] == "apache_2_0"
+    assert CHV1_DATASET_SPECS["sdxl_qwen_phase0"]["use_helper_caption"] is False
+
+    im = Image.new("RGB", (1024, 1024), (90, 130, 170))
+    buf = io.BytesIO()
+    im.save(buf, format="PNG")
+    img_bytes = buf.getvalue()
+    rows = [
+        {"image": {"bytes": img_bytes}, "caption": "red brick lighthouse overlooking rocky ocean waves at sunset"},
+        {"image": {"bytes": img_bytes}, "caption": "a happy child building a sandcastle on the beach"},
+        {"image": {"bytes": img_bytes}, "caption": "wooden sailboat docked beside stone harbor pier in afternoon sun"},
+    ]
+    pq_path = tmp_path / "train-shard_0-050e3d21bbaf.parquet"
+    pq.write_table(pa.Table.from_pylist(rows), pq_path)
+    out = list(iter_sdxl_qwen_phase0_parquet("data/train-shard_0-050e3d21bbaf.parquet", str(pq_path)))
+    assert len(out) == 2
+    assert out[0][0]["sample_id"] == "sqp0-train-shard_0-050e3d21bbaf_0"
+    assert out[1][0]["sample_id"] == "sqp0-train-shard_0-050e3d21bbaf_2"
+    assert out[0][0]["license_tier"] == "apache_2_0"
+    assert out[0][0]["metadata"]["requires_post_caption_safety_gate"] is True
+
+    q = build_commercial_highres_queue()
+    names = [s["name"] for s in q]
+    assert names.index("CHV1_omniedit_humans_00") < names.index("CHV1_phase0_00") < names.index("BuildApacheBaseSplit_v1")
+    assert all(s["tool"]["args"].get("dataset") != "nhr_edit_w2" for s in q)
+
 
 
 
