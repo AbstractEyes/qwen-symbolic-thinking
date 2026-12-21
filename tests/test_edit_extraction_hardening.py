@@ -494,3 +494,105 @@ def test_relational_edit_synth_same_source_batching_inline_retry_and_cache(monke
     )
     assert load_count["edit"] == 1, f"Expected pipeline cache hit (1 load), got {load_count['edit']}"
     res.clear_pipeline_cache()
+
+
+def test_auto_vram_batch_sizes_and_warning_free_edit_kwargs():
+    # Auto-VRAM batch sizing tiers
+    assert res._select_default_batch_sizes(95.6, quant="bf16") == (4, 3)
+    assert res._select_default_batch_sizes(80.0, quant="bf16") == (2, 2)
+    assert res._select_default_batch_sizes(80.0, quant="fp8") == (4, 2)
+    assert res._select_default_batch_sizes(48.0, quant="bf16") == (1, 1)
+
+    base_im = _textured_base(128, 128)
+    # Non-guidance-distilled Lightning edit (true_cfg_scale=1.0, guidance_scale=1.0): MUST omit negative_prompt & guidance_scale!
+    plain_pipe = types.SimpleNamespace(transformer=types.SimpleNamespace(config=types.SimpleNamespace(guidance_embeds=False)))
+    kw_lightning = res._build_edit_call_kwargs(
+        plain_pipe,
+        img_arg=[base_im],
+        prompt_arg="Change mug to blue.",
+        batch_size=1,
+        bw=128,
+        bh=128,
+        edit_accepts_wh=True,
+        edit_steps=8,
+        edit_true_cfg=1.0,
+        edit_guidance_scale=1.0,
+        edit_negative_prompt=" ",
+        generator=None,
+    )
+    assert "negative_prompt" not in kw_lightning
+    assert "guidance_scale" not in kw_lightning
+    assert kw_lightning["true_cfg_scale"] == 1.0
+
+    # Full-CFG edit (true_cfg_scale=4.0) + guidance-distilled model: MUST forward both!
+    distilled_pipe = types.SimpleNamespace(transformer=types.SimpleNamespace(config=types.SimpleNamespace(guidance_embeds=True)))
+    kw_cfg = res._build_edit_call_kwargs(
+        distilled_pipe,
+        img_arg=[[base_im]] * 3,
+        prompt_arg=["p1", "p2", "p3"],
+        batch_size=3,
+        bw=128,
+        bh=128,
+        edit_accepts_wh=True,
+        edit_steps=20,
+        edit_true_cfg=4.0,
+        edit_guidance_scale=1.0,
+        edit_negative_prompt="blurry",
+        generator=None,
+    )
+    assert kw_cfg["negative_prompt"] == ["blurry", "blurry", "blurry"]
+    assert kw_cfg["guidance_scale"] == 1.0
+
+
+def test_same_source_batch_caches_nested_layout_after_single_list_rejects():
+    base_im = _textured_base(128, 128)
+    good_a = _with_patch(base_im, box=(0.2, 0.2, 0.5, 0.5), color=(230, 50, 40))
+    good_b = _with_patch(base_im, box=(0.5, 0.5, 0.8, 0.8), color=(40, 190, 230))
+    seen_shapes = []
+
+    class _FakeGen:
+        def __init__(self, device="cpu"):
+            self.seed = 0
+
+        def manual_seed(self, s):
+            self.seed = int(s)
+            return self
+
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(is_available=lambda: False, empty_cache=lambda: None),
+        Generator=_FakeGen,
+        inference_mode=contextlib.nullcontext,
+    )
+
+    class NestedOnlyPipe:
+        def __call__(self, image, prompt, **kw):
+            assert "negative_prompt" not in kw and "guidance_scale" not in kw
+            if isinstance(prompt, list):
+                if len(image) == 1:
+                    seen_shapes.append("single_list_fail")
+                    raise ValueError("Cannot duplicate image of batch size 1 to 2 text prompts")
+                seen_shapes.append("nested_list_ok")
+                return types.SimpleNamespace(images=[good_a, good_b])
+            seen_shapes.append("single_ref")
+            return types.SimpleNamespace(images=[good_a])
+
+    pipe = NestedOnlyPipe()
+    # Call 1 probes single_list -> falls through to nested_list -> verifies independence -> caches nested_list!
+    out1, ok1 = res._run_same_source_edit_batch(
+        pipe, base_im=base_im, instructions=["a", "b"], seed_vals=[1, 2],
+        bw=128, bh=128, edit_accepts_wh=False, edit_steps=8, edit_true_cfg=1.0,
+        edit_guidance_scale=1.0, edit_negative_prompt=" ", allow_batched=True, torch_mod=fake_torch,
+    )
+    assert ok1 is True and len(out1) == 2
+    assert getattr(pipe, "_re_same_src_img_mode") == "nested_list"
+
+    # Call 2 jumps straight to cached nested_list without retrying single_list or running bleed ref again!
+    seen_shapes.clear()
+    out2, ok2 = res._run_same_source_edit_batch(
+        pipe, base_im=base_im, instructions=["a", "b"], seed_vals=[3, 4],
+        bw=128, bh=128, edit_accepts_wh=False, edit_steps=8, edit_true_cfg=1.0,
+        edit_guidance_scale=1.0, edit_negative_prompt=" ", allow_batched=True, torch_mod=fake_torch,
+    )
+    assert ok2 is True and len(out2) == 2
+    assert seen_shapes == ["nested_list_ok"]
+

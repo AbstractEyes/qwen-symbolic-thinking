@@ -1461,6 +1461,61 @@ def _run_t2i_batched(
     return base_images, base_relpaths
 
 
+def _select_default_batch_sizes(vram_gb: float, *, quant: str = "bf16") -> Tuple[int, int]:
+    """Auto-select safe `(t2i_batch_size, edit_batch_size)` based on GPU VRAM when caller leaves them unset."""
+    q = str(quant or "bf16").lower().strip()
+    if vram_gb >= 88.0:
+        # 96 GB G4 (RTX PRO 6000) / H200 / B200: 100% resident bf16 + ~38 GB headroom -> bs=4 T2I, bs=3 star-burst edit!
+        return 4, 3
+    if vram_gb >= 72.0:
+        # 80 GB A100 / H100: fp8 has ample headroom; bf16 stays safely at bs=2/2
+        return (4, 2) if q == "fp8" else (2, 2)
+    return 1, 1
+
+
+def _pipe_uses_guidance_embeds(pipe) -> bool:
+    """True only if the pipeline's DiT is guidance-distilled (`transformer.config.guidance_embeds == True`)."""
+    tr = getattr(pipe, "transformer", None)
+    cfg = getattr(tr, "config", None) if tr is not None else None
+    return bool(getattr(cfg, "guidance_embeds", False))
+
+
+def _build_edit_call_kwargs(
+    edit_pipe,
+    *,
+    img_arg: Any,
+    prompt_arg: Any,
+    batch_size: int,
+    bw: int,
+    bh: int,
+    edit_accepts_wh: bool,
+    edit_steps: int,
+    edit_true_cfg: float,
+    edit_guidance_scale: float,
+    edit_negative_prompt: Optional[str],
+    generator: Any,
+) -> Dict[str, Any]:
+    """Build clean `QwenImageEditPlusPipeline` kwargs without triggering benign CFG / guidance_scale warnings."""
+    kw: Dict[str, Any] = {
+        "image": img_arg,
+        "prompt": prompt_arg,
+        "num_inference_steps": int(edit_steps),
+        "true_cfg_scale": float(edit_true_cfg),
+        "num_images_per_prompt": 1,
+        "generator": generator,
+    }
+    # Only pass `guidance_scale` when the transformer actually consumes guidance_embeds (or non-default override)
+    if _pipe_uses_guidance_embeds(edit_pipe) or (edit_guidance_scale is not None and float(edit_guidance_scale) != 1.0):
+        kw["guidance_scale"] = float(edit_guidance_scale)
+    # Only pass `negative_prompt` when true CFG is actually enabled (`true_cfg_scale > 1.0`)
+    if float(edit_true_cfg) > 1.0 and edit_negative_prompt is not None:
+        kw["negative_prompt"] = [str(edit_negative_prompt)] * batch_size if batch_size > 1 else str(edit_negative_prompt)
+    if edit_accepts_wh:
+        kw["width"] = bw
+        kw["height"] = bh
+    return kw
+
+
 def _call_single_edit(
     edit_pipe,
     *,
@@ -1472,24 +1527,25 @@ def _call_single_edit(
     edit_steps: int,
     edit_true_cfg: float,
     edit_guidance_scale: float,
-    edit_negative_prompt: str,
+    edit_negative_prompt: Optional[str],
     seed_val: int,
     torch_mod,
 ) -> Image.Image:
     gen = torch_mod.Generator(device="cpu").manual_seed(int(seed_val))
-    kw_e: Dict[str, Any] = {
-        "image": [base_im],
-        "prompt": instruction,
-        "num_inference_steps": int(edit_steps),
-        "true_cfg_scale": float(edit_true_cfg),
-        "guidance_scale": float(edit_guidance_scale),
-        "negative_prompt": str(edit_negative_prompt),
-        "num_images_per_prompt": 1,
-        "generator": gen,
-    }
-    if edit_accepts_wh:
-        kw_e["width"] = bw
-        kw_e["height"] = bh
+    kw_e = _build_edit_call_kwargs(
+        edit_pipe,
+        img_arg=[base_im],
+        prompt_arg=instruction,
+        batch_size=1,
+        bw=bw,
+        bh=bh,
+        edit_accepts_wh=edit_accepts_wh,
+        edit_steps=edit_steps,
+        edit_true_cfg=edit_true_cfg,
+        edit_guidance_scale=edit_guidance_scale,
+        edit_negative_prompt=edit_negative_prompt,
+        generator=gen,
+    )
     with torch_mod.inference_mode():
         eim = edit_pipe(**kw_e).images[0].convert("RGB")
     if eim.size != base_im.size:
@@ -1509,32 +1565,46 @@ def _run_same_source_edit_batch(
     edit_steps: int,
     edit_true_cfg: float,
     edit_guidance_scale: float,
-    edit_negative_prompt: str,
+    edit_negative_prompt: Optional[str],
     allow_batched: bool,
     torch_mod,
 ) -> Tuple[List[Image.Image], bool]:
     """Run multiple edit prompts sharing ONE `base_im` together (single source-image encode per star-burst!)
-    with a one-time runtime independence/bleed check (`diff <= 0.035`) and safe serial fallback."""
+    with cached verified image-arg layout, bleed independence guard (`diff <= 0.035`), OOM halving, and serial fallback."""
     B = len(instructions)
     if B == 0:
         return [], allow_batched
+    cached_mode = getattr(edit_pipe, "_re_same_src_img_mode", None)
+    if cached_mode == "disabled":
+        allow_batched = False
+
     if allow_batched and B > 1:
-        for img_arg in ([base_im], [[base_im]] * B):
+        candidates: List[Tuple[str, Any]] = [
+            ("single_list", [base_im]),
+            ("nested_list", [[base_im]] * B),
+        ]
+        if cached_mode in ("single_list", "nested_list"):
+            candidates = [c for c in candidates if c[0] == cached_mode]
+
+        ref0_cache: Optional[Image.Image] = None
+        bleed_failed_all = False
+        for mode_name, img_arg in candidates:
             try:
                 gens = [torch_mod.Generator(device="cpu").manual_seed(int(sv)) for sv in seed_vals]
-                kw_b: Dict[str, Any] = {
-                    "image": img_arg,
-                    "prompt": list(instructions),
-                    "num_inference_steps": int(edit_steps),
-                    "true_cfg_scale": float(edit_true_cfg),
-                    "guidance_scale": float(edit_guidance_scale),
-                    "negative_prompt": [str(edit_negative_prompt)] * B,
-                    "num_images_per_prompt": 1,
-                    "generator": gens,
-                }
-                if edit_accepts_wh:
-                    kw_b["width"] = bw
-                    kw_b["height"] = bh
+                kw_b = _build_edit_call_kwargs(
+                    edit_pipe,
+                    img_arg=img_arg,
+                    prompt_arg=list(instructions),
+                    batch_size=B,
+                    bw=bw,
+                    bh=bh,
+                    edit_accepts_wh=edit_accepts_wh,
+                    edit_steps=edit_steps,
+                    edit_true_cfg=edit_true_cfg,
+                    edit_guidance_scale=edit_guidance_scale,
+                    edit_negative_prompt=edit_negative_prompt,
+                    generator=gens,
+                )
                 with torch_mod.inference_mode():
                     out = edit_pipe(**kw_b).images
                 if len(out) != B:
@@ -1544,35 +1614,76 @@ def _run_same_source_edit_batch(
                     for im in out
                 ]
                 # One-time bleed independence check guaranteeing batched outputs match bs=1 cleanly
-                if not getattr(edit_pipe, "_re_same_src_batch_checked", False):
-                    ref0 = _call_single_edit(
-                        edit_pipe,
-                        base_im=base_im,
-                        instruction=instructions[0],
-                        bw=bw,
-                        bh=bh,
-                        edit_accepts_wh=edit_accepts_wh,
-                        edit_steps=edit_steps,
-                        edit_true_cfg=edit_true_cfg,
-                        edit_guidance_scale=edit_guidance_scale,
-                        edit_negative_prompt=edit_negative_prompt,
-                        seed_val=seed_vals[0],
-                        torch_mod=torch_mod,
-                    )
+                if cached_mode is None:
+                    if ref0_cache is None:
+                        ref0_cache = _call_single_edit(
+                            edit_pipe,
+                            base_im=base_im,
+                            instruction=instructions[0],
+                            bw=bw,
+                            bh=bh,
+                            edit_accepts_wh=edit_accepts_wh,
+                            edit_steps=edit_steps,
+                            edit_true_cfg=edit_true_cfg,
+                            edit_guidance_scale=edit_guidance_scale,
+                            edit_negative_prompt=edit_negative_prompt,
+                            seed_val=seed_vals[0],
+                            torch_mod=torch_mod,
+                        )
                     a0 = np.asarray(out_rgb[0].resize((128, 128), Image.BILINEAR), dtype=np.float32) / 255.0
-                    r0 = np.asarray(ref0.resize((128, 128), Image.BILINEAR), dtype=np.float32) / 255.0
+                    r0 = np.asarray(ref0_cache.resize((128, 128), Image.BILINEAR), dtype=np.float32) / 255.0
                     diff0 = float(np.abs(a0 - r0).mean())
-                    edit_pipe._re_same_src_batch_checked = True
                     if diff0 > 0.035:
-                        print(f"  [SAME-SRC BATCH BLEED GUARD] diff={diff0:.4f} > 0.035 -> using bs=1", flush=True)
-                        allow_batched = False
-                        break
-                    print(f"  [SAME-SRC BATCH VERIFIED] bs={B} independent (diff={diff0:.4f} <= 0.035)", flush=True)
+                        print(f"  [SAME-SRC BATCH BLEED GUARD] mode={mode_name} diff={diff0:.4f} > 0.035 -> trying next layout", flush=True)
+                        bleed_failed_all = True
+                        continue
+                    edit_pipe._re_same_src_img_mode = mode_name
+                    edit_pipe._re_same_src_batch_checked = True
+                    print(f"  [SAME-SRC BATCH VERIFIED] mode={mode_name} bs={B} independent (diff={diff0:.4f} <= 0.035)", flush=True)
                 return out_rgb, True
             except Exception as exc:
-                if "OutOfMemoryError" in type(exc).__name__ and torch_mod.cuda.is_available():
-                    torch_mod.cuda.empty_cache()
+                if "OutOfMemoryError" in type(exc).__name__:
+                    if torch_mod.cuda.is_available():
+                        torch_mod.cuda.empty_cache()
+                    if B > 2:
+                        mid = B // 2
+                        l_out, ok1 = _run_same_source_edit_batch(
+                            edit_pipe,
+                            base_im=base_im,
+                            instructions=instructions[:mid],
+                            seed_vals=seed_vals[:mid],
+                            bw=bw,
+                            bh=bh,
+                            edit_accepts_wh=edit_accepts_wh,
+                            edit_steps=edit_steps,
+                            edit_true_cfg=edit_true_cfg,
+                            edit_guidance_scale=edit_guidance_scale,
+                            edit_negative_prompt=edit_negative_prompt,
+                            allow_batched=True,
+                            torch_mod=torch_mod,
+                        )
+                        r_out, ok2 = _run_same_source_edit_batch(
+                            edit_pipe,
+                            base_im=base_im,
+                            instructions=instructions[mid:],
+                            seed_vals=seed_vals[mid:],
+                            bw=bw,
+                            bh=bh,
+                            edit_accepts_wh=edit_accepts_wh,
+                            edit_steps=edit_steps,
+                            edit_true_cfg=edit_true_cfg,
+                            edit_guidance_scale=edit_guidance_scale,
+                            edit_negative_prompt=edit_negative_prompt,
+                            allow_batched=ok1,
+                            torch_mod=torch_mod,
+                        )
+                        return l_out + r_out, ok2
+                    edit_pipe._re_same_src_img_mode = "disabled"
+                    allow_batched = False
+                    break
                 continue
+        if bleed_failed_all or cached_mode is None:
+            edit_pipe._re_same_src_img_mode = "disabled"
         allow_batched = False
 
     outs = [
@@ -1646,8 +1757,8 @@ def run(
     repo: str = PREP_DATASET_REPO,
     quant: str = "bf16",
     compile_transformer: bool = False,
-    t2i_batch_size: int = 1,
-    edit_batch_size: int = 1,
+    t2i_batch_size: Optional[int] = None,
+    edit_batch_size: Optional[int] = None,
     max_retries: int = 1,
     reuse_pipeline_cache: bool = True,
 ) -> Dict[str, Any]:
@@ -1661,6 +1772,10 @@ def run(
     _configure_cuda_fast_path(torch)
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 0.0
     offload_mode = _select_offload_mode(vram_gb)
+    auto_t2i_bs, auto_edit_bs = _select_default_batch_sizes(vram_gb, quant=quant)
+    eff_t2i_bs = max(1, int(auto_t2i_bs if t2i_batch_size is None else t2i_batch_size))
+    eff_edit_bs = max(1, int(auto_edit_bs if edit_batch_size is None else edit_batch_size))
+    bs_tag = "auto" if (t2i_batch_size is None and edit_batch_size is None) else "override"
 
     if seed_source == "curated_mirrors":
         bps = list(CURATED_MIRROR_BLUEPRINTS)
@@ -1706,7 +1821,7 @@ def run(
     print(
         f"relational_edit_synth {tag}: scenes={len(bps)} | source={seed_source} | reuse_base={reuse_base_from_tag} | "
         f"lightning={use_lightning} (steps={t2i_steps}/{edit_steps}, cfg={t2i_true_cfg}/{edit_true_cfg}) | "
-        f"quant={quant} bs={t2i_batch_size}/{edit_batch_size} retries={max_retries} | "
+        f"quant={quant} bs={eff_t2i_bs}/{eff_edit_bs}({bs_tag}) retries={max_retries} | "
         f"vram={vram_gb:.1f}GB offload={offload_mode}",
         flush=True,
     )
@@ -1766,7 +1881,7 @@ def run(
                 t2i_true_cfg=float(t2i_true_cfg),
                 neg_t2i=neg_t2i,
                 seed=int(seed),
-                t2i_batch_size=int(t2i_batch_size),
+                t2i_batch_size=eff_t2i_bs,
                 run_dir=run_dir,
                 webp_quality=int(webp_quality),
                 io_pool=io_pool,
@@ -1826,8 +1941,7 @@ def run(
         retry_counts: Dict[Tuple[str, str], int] = {}
         edits_retried = 0
         edits_recovered = 0
-        allow_same_src_batch = int(edit_batch_size) > 1
-        eff_edit_bs = max(1, int(edit_batch_size))
+        allow_same_src_batch = eff_edit_bs > 1
 
         for si, bp in enumerate(bps):
             skey = bp["scene_key"]
@@ -1846,6 +1960,7 @@ def run(
             # Generate edits in same-source star-burst batches (encodes base_im once per batch when supported!)
             t_scene = time.time()
             cand_ims: List[Image.Image] = []
+            used_edit_bs_list: List[int] = []
             for b0 in range(0, len(ops), eff_edit_bs):
                 sub_instrs = full_instrs[b0 : b0 + eff_edit_bs]
                 sub_seeds = seed_vals[b0 : b0 + eff_edit_bs]
@@ -1860,11 +1975,13 @@ def run(
                     edit_steps=int(edit_steps),
                     edit_true_cfg=float(edit_true_cfg),
                     edit_guidance_scale=float(edit_guidance_scale),
-                    edit_negative_prompt=str(edit_negative_prompt),
+                    edit_negative_prompt=str(edit_negative_prompt) if edit_negative_prompt is not None else None,
                     allow_batched=allow_same_src_batch,
                     torch_mod=torch,
                 )
                 cand_ims.extend(batch_ims)
+                chunk_bs = len(sub_instrs) if (allow_same_src_batch and len(sub_instrs) > 1) else 1
+                used_edit_bs_list.extend([chunk_bs] * len(batch_ims))
             scene_dt = time.time() - t_scene
 
             # Inline fast pixel QC gate + deterministic seed retry while edit_pipe is still hot in VRAM!
@@ -1901,7 +2018,7 @@ def run(
                                 edit_steps=int(edit_steps),
                                 edit_true_cfg=float(edit_true_cfg),
                                 edit_guidance_scale=float(edit_guidance_scale),
-                                edit_negative_prompt=str(edit_negative_prompt),
+                                edit_negative_prompt=str(edit_negative_prompt) if edit_negative_prompt is not None else None,
                                 seed_val=retry_seed,
                                 torch_mod=torch,
                             )
@@ -1935,8 +2052,9 @@ def run(
                 edit_images[(skey, oid)] = eim
                 edit_relpaths[(skey, oid)] = rel
                 retry_counts[(skey, oid)] = n_retried
+                bs_used = used_edit_bs_list[ei] if ei < len(used_edit_bs_list) else 1
                 print(
-                    f"  [Edit {si+1}/{len(bps)}.{ei+1}] {skey}__{oid} ({otype}) "
+                    f"  [Edit {si+1}/{len(bps)}.{ei+1}] {skey}__{oid} ({otype}, bs={bs_used}) "
                     f"in {scene_dt/max(len(ops), 1):.1f}s" + (f" [retries={n_retried}]" if n_retried else ""),
                     flush=True,
                 )
