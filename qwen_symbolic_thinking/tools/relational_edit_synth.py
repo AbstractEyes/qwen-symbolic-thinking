@@ -27,6 +27,7 @@ import math
 import os
 import re
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
@@ -36,6 +37,12 @@ from PIL import Image, ImageDraw
 from .. import EXTRACTION_REPO, __version__, chain, hub
 from .coco_gt_geometry import DEPTH_MODEL_ID, DepthNormalEstimator
 from .commercial_highres_specs import compute_edit_diff_geometry
+from .edit_quality import (
+    check_image_integrity,
+    classify_edit_taxonomy,
+    extract_avoid_terms,
+    extract_clean_edit_bbox,
+)
 from .multi_domain_dual_extract import assign_deterministic_split, text_safety_reason
 
 PREP_DATASET_REPO = "AbstractPhil/qwen-image-edit-extractions-prep"
@@ -762,12 +769,19 @@ def evaluate_relational_edit_pair(
     min_diff_area: float = 0.012,
     max_diff_area_localized: float = 0.68,
     min_optics_depth_corr: float = 0.90,
+    check_integrity: bool = True,
 ) -> Dict[str, Any]:
-    """Verify pixel-aligned continuity, expected edit-point hit, and 3D depth rationality."""
+    """Verify pixel-aligned continuity, collapse/noise integrity, expected edit-point hit, and 3D depth rationality."""
     diff = compute_edit_diff_geometry(base_im, edit_im, depth_src=depth_base, depth_dst=depth_edit)
+    clean_geo = extract_clean_edit_bbox(base_im, edit_im)
+    integrity = check_image_integrity(base_im, edit_im) if check_integrity else {"integrity_passed": True, "integrity_reject_reason": None}
+
     area = float(diff.get("diff_area_frac") or 0.0)
     bg_l1 = float(diff.get("bg_stability_l1") or 0.0)
-    bbox = diff.get("diff_bbox_xyxy_norm") or [0.0, 0.0, 0.0, 0.0]
+    # Use noise-robust clean edit_bbox when populated so single-pixel speckles don't blow up bbox/centroid!
+    clean_bbox = clean_geo["edit_bbox"]
+    raw_bbox = diff.get("diff_bbox_xyxy_norm") or [0.0, 0.0, 0.0, 0.0]
+    bbox = clean_bbox if (clean_bbox[2] > clean_bbox[0] and clean_bbox[3] > clean_bbox[1]) else raw_bbox
     cx = 0.5 * (float(bbox[0]) + float(bbox[2]))
     cy = 0.5 * (float(bbox[1]) + float(bbox[3]))
 
@@ -788,9 +802,11 @@ def evaluate_relational_edit_pair(
         if a.shape == b.shape and float(a.std()) > 1e-5 and float(b.std()) > 1e-5:
             depth_corr = round(float(np.corrcoef(a, b)[0, 1]), 4)
 
-    # Hard quality gate per edit axis
+    # Hard quality gate per edit axis (integrity collapse/noise/border checked first!)
     reject_reason: Optional[str] = None
-    if area < float(min_diff_area):
+    if not integrity.get("integrity_passed", True):
+        reject_reason = str(integrity["integrity_reject_reason"])
+    elif area < float(min_diff_area):
         reject_reason = f"noop_edit(area={area:.4f}<{min_diff_area})"
     elif op_type == "optics_shift":
         if depth_corr is not None and depth_corr < float(min_optics_depth_corr):
@@ -813,6 +829,11 @@ def evaluate_relational_edit_pair(
 
     return {
         **diff,
+        "edit_bbox": bbox,
+        "diff_l1": clean_geo["diff_l1"],
+        "fg_l1": clean_geo["fg_l1"],
+        "bg_preservation_l1": clean_geo["bg_preservation_l1"],
+        "integrity": integrity,
         "edit_point_xy": [round(cx, 4), round(cy, 4)],
         "expected_region": expected_region,
         "expected_region_xyxy": [rx0, ry0, rx1, ry1],
@@ -900,6 +921,68 @@ LIGHTNING_SCHEDULER_CONFIG: Dict[str, Any] = {
 }
 
 
+_PIPELINE_CACHE: Dict[str, Tuple[Tuple[Any, ...], Any]] = {}
+
+
+def clear_pipeline_cache() -> None:
+    """Release any resident cached T2I/Edit pipeline and reclaim CUDA memory."""
+    if not _PIPELINE_CACHE:
+        return
+    _PIPELINE_CACHE.clear()
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
+
+
+def _configure_cuda_fast_path(torch_mod) -> None:
+    """Enable TF32 tensor cores and high-precision matmul fast paths on Ada/Ampere/Hopper/Blackwell."""
+    try:
+        if torch_mod.cuda.is_available():
+            if hasattr(torch_mod, "backends"):
+                if hasattr(torch_mod.backends, "cuda") and hasattr(torch_mod.backends.cuda, "matmul"):
+                    torch_mod.backends.cuda.matmul.allow_tf32 = True
+                if hasattr(torch_mod.backends, "cudnn"):
+                    torch_mod.backends.cudnn.allow_tf32 = True
+            if hasattr(torch_mod, "set_float32_matmul_precision"):
+                torch_mod.set_float32_matmul_precision("high")
+    except Exception:
+        pass
+
+
+def _fuse_and_unload_lora(pipe, repo_id: str, weight_name: str, scale: float, token: Optional[str]) -> bool:
+    """Load, fuse into base GEMMs, and strip PEFT wrappers for zero hook overhead."""
+    pipe.load_lora_weights(repo_id, weight_name=weight_name, token=token)
+    try:
+        pipe.fuse_lora(lora_scale=float(scale))
+        if hasattr(pipe, "unload_lora_weights"):
+            pipe.unload_lora_weights()
+        return True
+    except Exception:
+        return False
+
+
+def _apply_optional_quant_and_compile(pipe, *, quant: str = "bf16", compile_transformer: bool = False) -> None:
+    """Optionally quantize transformer weights to FP8 (`torchao`) and/or `torch.compile` the DiT."""
+    if str(quant or "bf16").lower() == "fp8" and hasattr(pipe, "transformer"):
+        try:
+            from torchao.quantization import Float8WeightOnlyConfig, quantize_
+            quantize_(pipe.transformer, Float8WeightOnlyConfig())
+            print("  [FAST-PATH] Applied torchao Float8WeightOnly quantization to transformer", flush=True)
+        except Exception as exc:
+            print(f"  [FAST-PATH WARN] FP8 quantization unavailable ({type(exc).__name__}: {str(exc)[:100]}); using bf16", flush=True)
+    if compile_transformer and hasattr(pipe, "transformer"):
+        try:
+            import torch
+            pipe.transformer = torch.compile(pipe.transformer, mode="default")
+            print("  [FAST-PATH] Enabled torch.compile on transformer", flush=True)
+        except Exception as exc:
+            print(f"  [FAST-PATH WARN] torch.compile skipped ({type(exc).__name__}: {str(exc)[:100]})", flush=True)
+
+
 def _place_pipeline(pipe, offload_mode: str) -> None:
     """Place a 20B Qwen-Image pipeline cleanly based on available GPU VRAM."""
     if offload_mode == "sequential":
@@ -927,21 +1010,21 @@ def _load_t2i_pipeline(
     lora_weight: str = LIGHTNING_T2I_LORA_WEIGHT,
     lora_scale: float = 1.0,
     offload_mode: str = "none",
+    quant: str = "bf16",
+    compile_transformer: bool = False,
 ):
     import torch
     from diffusers import DiffusionPipeline, FlowMatchEulerDiscreteScheduler
 
+    _configure_cuda_fast_path(torch)
     tok = hub.token()
     load_kw: Dict[str, Any] = {"torch_dtype": torch.bfloat16, "token": tok}
     if use_lightning and lora_repo:
         load_kw["scheduler"] = FlowMatchEulerDiscreteScheduler.from_config(LIGHTNING_SCHEDULER_CONFIG)
     pipe = DiffusionPipeline.from_pretrained(model_id, **load_kw)
     if use_lightning and lora_repo:
-        pipe.load_lora_weights(lora_repo, weight_name=lora_weight, token=tok)
-        try:
-            pipe.fuse_lora(lora_scale=float(lora_scale))
-        except Exception:
-            pass
+        _fuse_and_unload_lora(pipe, lora_repo, lora_weight, float(lora_scale), tok)
+    _apply_optional_quant_and_compile(pipe, quant=quant, compile_transformer=compile_transformer)
     _place_pipeline(pipe, offload_mode)
     pipe.set_progress_bar_config(disable=True)
     return pipe
@@ -958,31 +1041,31 @@ def _load_edit_pipeline(
     extra_lora_weight: Optional[str] = None,
     extra_lora_scale: float = 0.85,
     offload_mode: str = "none",
+    quant: str = "bf16",
+    compile_transformer: bool = False,
 ):
     import torch
     from diffusers import FlowMatchEulerDiscreteScheduler, QwenImageEditPlusPipeline
 
+    _configure_cuda_fast_path(torch)
     tok = hub.token()
     load_kw: Dict[str, Any] = {"torch_dtype": torch.bfloat16, "token": tok}
     if use_lightning and lora_repo:
         load_kw["scheduler"] = FlowMatchEulerDiscreteScheduler.from_config(LIGHTNING_SCHEDULER_CONFIG)
     pipe = QwenImageEditPlusPipeline.from_pretrained(model_id, **load_kw)
+    # Sequentially fuse EVERY LoRA into base GEMMs and strip PEFT wrappers -> ZERO hook overhead!
     if use_lightning and lora_repo:
-        pipe.load_lora_weights(lora_repo, weight_name=lora_weight, adapter_name="lightning", token=tok)
+        fused_l = _fuse_and_unload_lora(pipe, lora_repo, lora_weight, float(lora_scale), tok)
         if extra_lora_repo and extra_lora_weight:
-            pipe.load_lora_weights(extra_lora_repo, weight_name=extra_lora_weight, adapter_name="extra", token=tok)
-            pipe.set_adapters(["lightning", "extra"], adapter_weights=[float(lora_scale), float(extra_lora_scale)])
-        else:
-            try:
-                pipe.fuse_lora(lora_scale=float(lora_scale))
-            except Exception:
-                pass
+            if fused_l:
+                _fuse_and_unload_lora(pipe, extra_lora_repo, extra_lora_weight, float(extra_lora_scale), tok)
+            else:
+                pipe.load_lora_weights(extra_lora_repo, weight_name=extra_lora_weight, adapter_name="extra", token=tok)
+                if hasattr(pipe, "set_adapters"):
+                    pipe.set_adapters(["default", "extra"], adapter_weights=[float(lora_scale), float(extra_lora_scale)])
     elif extra_lora_repo and extra_lora_weight:
-        pipe.load_lora_weights(extra_lora_repo, weight_name=extra_lora_weight, token=tok)
-        try:
-            pipe.fuse_lora(lora_scale=float(extra_lora_scale))
-        except Exception:
-            pass
+        _fuse_and_unload_lora(pipe, extra_lora_repo, extra_lora_weight, float(extra_lora_scale), tok)
+    _apply_optional_quant_and_compile(pipe, quant=quant, compile_transformer=compile_transformer)
     _place_pipeline(pipe, offload_mode)
     pipe.set_progress_bar_config(disable=True)
     return pipe
@@ -1243,6 +1326,275 @@ def _ship_with_spill(
     raise RuntimeError(f"Failed to ship {repo_folder} to any repo in {candidates}")
 
 
+_RETRYABLE_REJECT_PREFIXES = (
+    "noop_edit",
+    "collapse_flat",
+    "collapse_black",
+    "collapse_white",
+    "noise_explosion",
+    "border_artifact",
+    "localized_bg_drift",
+    "overbroad_edit",
+    "missed_edit_point",
+    "weak_camera_shift",
+)
+
+
+def _is_retryable_reject(reason: Optional[str]) -> bool:
+    if not reason:
+        return False
+    return any(str(reason).startswith(p) for p in _RETRYABLE_REJECT_PREFIXES)
+
+
+def _save_webp_file(im: Image.Image, dst: Path, quality: int) -> None:
+    im.save(dst, format="WEBP", quality=int(quality), method=4)
+
+
+def _get_or_load_cached_pipeline(
+    slot: str,
+    cache_key: Tuple[Any, ...],
+    loader,
+    *,
+    use_cache: bool = True,
+):
+    """Single-slot VRAM-safe pipeline cache: reuses identical Edit/T2I pipelines across consecutive queue specs."""
+    if not use_cache:
+        clear_pipeline_cache()
+        return loader()
+    existing = _PIPELINE_CACHE.get(slot)
+    if existing is not None and existing[0] == cache_key:
+        print(f"  [PIPELINE CACHE HIT] Reusing resident {slot} pipeline (0.0s load!)", flush=True)
+        return existing[1]
+    # Evict any other cached pipeline before loading so VRAM never holds two 20B models simultaneously!
+    clear_pipeline_cache()
+    pipe = loader()
+    _PIPELINE_CACHE[slot] = (cache_key, pipe)
+    return pipe
+
+
+def _run_t2i_batched(
+    t2i_pipe,
+    bps: List[Dict[str, Any]],
+    *,
+    t2i_steps: int,
+    t2i_true_cfg: float,
+    neg_t2i: str,
+    seed: int,
+    t2i_batch_size: int,
+    run_dir: Path,
+    webp_quality: int,
+    io_pool: ThreadPoolExecutor,
+    io_futures: List[Future],
+    torch_mod,
+) -> Tuple[Dict[str, Image.Image], Dict[str, str]]:
+    """Generate base scenes grouped by exact `(width, height)` aspect bucket with optional batching + async WebP saves."""
+    by_wh: Dict[Tuple[int, int], List[Tuple[int, Dict[str, Any]]]] = collections.defaultdict(list)
+    for si, bp in enumerate(bps):
+        w, h = ASPECT_BUCKETS.get(bp.get("aspect", "1:1"), (1024, 1024))
+        by_wh[(w, h)].append((si, bp))
+
+    base_images: Dict[str, Image.Image] = {}
+    base_relpaths: Dict[str, str] = {}
+    eff_bs = max(1, int(t2i_batch_size))
+    done_cnt = 0
+
+    for (w, h), bucket in by_wh.items():
+        i0 = 0
+        while i0 < len(bucket):
+            chunk = bucket[i0 : i0 + eff_bs]
+            B = len(chunk)
+            t_s = time.time()
+            ims_out: Optional[List[Image.Image]] = None
+
+            if B > 1:
+                try:
+                    prompts_b = [bp["base_prompt"] for _, bp in chunk]
+                    gens_b = [torch_mod.Generator(device="cpu").manual_seed(int(seed) + si * 101) for si, _ in chunk]
+                    kw_b: Dict[str, Any] = {
+                        "prompt": prompts_b,
+                        "width": w,
+                        "height": h,
+                        "num_inference_steps": int(t2i_steps),
+                        "true_cfg_scale": float(t2i_true_cfg),
+                        "generator": gens_b,
+                    }
+                    if float(t2i_true_cfg) > 1.0 and neg_t2i:
+                        kw_b["negative_prompt"] = [neg_t2i] * B
+                    with torch_mod.inference_mode():
+                        out = t2i_pipe(**kw_b).images
+                    if len(out) == B:
+                        ims_out = [im.convert("RGB") for im in out]
+                except Exception as exc:
+                    print(f"  [T2I BATCH FALLBACK] bs={B} -> bs=1 ({type(exc).__name__}: {str(exc)[:100]})", flush=True)
+                    eff_bs = 1
+                    if torch_mod.cuda.is_available():
+                        torch_mod.cuda.empty_cache()
+
+            if ims_out is None:
+                ims_out = []
+                for si, bp in chunk:
+                    gen = torch_mod.Generator(device="cpu").manual_seed(int(seed) + si * 101)
+                    kw: Dict[str, Any] = {
+                        "prompt": bp["base_prompt"],
+                        "width": w,
+                        "height": h,
+                        "num_inference_steps": int(t2i_steps),
+                        "true_cfg_scale": float(t2i_true_cfg),
+                        "generator": gen,
+                    }
+                    if float(t2i_true_cfg) > 1.0 and neg_t2i:
+                        kw["negative_prompt"] = neg_t2i
+                    with torch_mod.inference_mode():
+                        ims_out.append(t2i_pipe(**kw).images[0].convert("RGB"))
+
+            dt = time.time() - t_s
+            for (si, bp), im in zip(chunk, ims_out):
+                skey = bp["scene_key"]
+                rel = f"images/{skey}__base.webp"
+                io_futures.append(io_pool.submit(_save_webp_file, im, run_dir / rel, int(webp_quality)))
+                base_images[skey] = im
+                base_relpaths[skey] = rel
+                done_cnt += 1
+                print(f"  [Base {done_cnt}/{len(bps)}] {skey} ({w}x{h}, bs={len(chunk)}) in {dt/len(chunk):.1f}s/img", flush=True)
+            i0 += len(chunk)
+
+    return base_images, base_relpaths
+
+
+def _call_single_edit(
+    edit_pipe,
+    *,
+    base_im: Image.Image,
+    instruction: str,
+    bw: int,
+    bh: int,
+    edit_accepts_wh: bool,
+    edit_steps: int,
+    edit_true_cfg: float,
+    edit_guidance_scale: float,
+    edit_negative_prompt: str,
+    seed_val: int,
+    torch_mod,
+) -> Image.Image:
+    gen = torch_mod.Generator(device="cpu").manual_seed(int(seed_val))
+    kw_e: Dict[str, Any] = {
+        "image": [base_im],
+        "prompt": instruction,
+        "num_inference_steps": int(edit_steps),
+        "true_cfg_scale": float(edit_true_cfg),
+        "guidance_scale": float(edit_guidance_scale),
+        "negative_prompt": str(edit_negative_prompt),
+        "num_images_per_prompt": 1,
+        "generator": gen,
+    }
+    if edit_accepts_wh:
+        kw_e["width"] = bw
+        kw_e["height"] = bh
+    with torch_mod.inference_mode():
+        eim = edit_pipe(**kw_e).images[0].convert("RGB")
+    if eim.size != base_im.size:
+        eim = eim.resize(base_im.size, Image.LANCZOS)
+    return eim
+
+
+def _run_same_source_edit_batch(
+    edit_pipe,
+    *,
+    base_im: Image.Image,
+    instructions: List[str],
+    seed_vals: List[int],
+    bw: int,
+    bh: int,
+    edit_accepts_wh: bool,
+    edit_steps: int,
+    edit_true_cfg: float,
+    edit_guidance_scale: float,
+    edit_negative_prompt: str,
+    allow_batched: bool,
+    torch_mod,
+) -> Tuple[List[Image.Image], bool]:
+    """Run multiple edit prompts sharing ONE `base_im` together (single source-image encode per star-burst!)
+    with a one-time runtime independence/bleed check (`diff <= 0.035`) and safe serial fallback."""
+    B = len(instructions)
+    if B == 0:
+        return [], allow_batched
+    if allow_batched and B > 1:
+        for img_arg in ([base_im], [[base_im]] * B):
+            try:
+                gens = [torch_mod.Generator(device="cpu").manual_seed(int(sv)) for sv in seed_vals]
+                kw_b: Dict[str, Any] = {
+                    "image": img_arg,
+                    "prompt": list(instructions),
+                    "num_inference_steps": int(edit_steps),
+                    "true_cfg_scale": float(edit_true_cfg),
+                    "guidance_scale": float(edit_guidance_scale),
+                    "negative_prompt": [str(edit_negative_prompt)] * B,
+                    "num_images_per_prompt": 1,
+                    "generator": gens,
+                }
+                if edit_accepts_wh:
+                    kw_b["width"] = bw
+                    kw_b["height"] = bh
+                with torch_mod.inference_mode():
+                    out = edit_pipe(**kw_b).images
+                if len(out) != B:
+                    continue
+                out_rgb = [
+                    (im.convert("RGB").resize(base_im.size, Image.LANCZOS) if im.size != base_im.size else im.convert("RGB"))
+                    for im in out
+                ]
+                # One-time bleed independence check guaranteeing batched outputs match bs=1 cleanly
+                if not getattr(edit_pipe, "_re_same_src_batch_checked", False):
+                    ref0 = _call_single_edit(
+                        edit_pipe,
+                        base_im=base_im,
+                        instruction=instructions[0],
+                        bw=bw,
+                        bh=bh,
+                        edit_accepts_wh=edit_accepts_wh,
+                        edit_steps=edit_steps,
+                        edit_true_cfg=edit_true_cfg,
+                        edit_guidance_scale=edit_guidance_scale,
+                        edit_negative_prompt=edit_negative_prompt,
+                        seed_val=seed_vals[0],
+                        torch_mod=torch_mod,
+                    )
+                    a0 = np.asarray(out_rgb[0].resize((128, 128), Image.BILINEAR), dtype=np.float32) / 255.0
+                    r0 = np.asarray(ref0.resize((128, 128), Image.BILINEAR), dtype=np.float32) / 255.0
+                    diff0 = float(np.abs(a0 - r0).mean())
+                    edit_pipe._re_same_src_batch_checked = True
+                    if diff0 > 0.035:
+                        print(f"  [SAME-SRC BATCH BLEED GUARD] diff={diff0:.4f} > 0.035 -> using bs=1", flush=True)
+                        allow_batched = False
+                        break
+                    print(f"  [SAME-SRC BATCH VERIFIED] bs={B} independent (diff={diff0:.4f} <= 0.035)", flush=True)
+                return out_rgb, True
+            except Exception as exc:
+                if "OutOfMemoryError" in type(exc).__name__ and torch_mod.cuda.is_available():
+                    torch_mod.cuda.empty_cache()
+                continue
+        allow_batched = False
+
+    outs = [
+        _call_single_edit(
+            edit_pipe,
+            base_im=base_im,
+            instruction=instr,
+            bw=bw,
+            bh=bh,
+            edit_accepts_wh=edit_accepts_wh,
+            edit_steps=edit_steps,
+            edit_true_cfg=edit_true_cfg,
+            edit_guidance_scale=edit_guidance_scale,
+            edit_negative_prompt=edit_negative_prompt,
+            seed_val=sv,
+            torch_mod=torch_mod,
+        )
+        for instr, sv in zip(instructions, seed_vals)
+    ]
+    return outs, allow_batched
+
+
 def run(
     *,
     seed_source: str = "curated_mirrors",
@@ -1292,13 +1644,21 @@ def run(
     do_ship: bool = True,
     tag: str = "RE_pilot",
     repo: str = PREP_DATASET_REPO,
+    quant: str = "bf16",
+    compile_transformer: bool = False,
+    t2i_batch_size: int = 1,
+    edit_batch_size: int = 1,
+    max_retries: int = 1,
+    reuse_pipeline_cache: bool = True,
 ) -> Dict[str, Any]:
     """Synthesize base scenes (`Qwen-Image-2512`), apply relational edits (`Qwen-Image-Edit-2511`),
-    run geometric + depth verification, build visual contact sheets, and ship to HF dataset repo."""
+    run geometric + collapse/noise + depth verification with inline retry, build visual contact sheets,
+    and ship to HF dataset repo."""
     import inspect
     import torch
 
     t0 = time.time()
+    _configure_cuda_fast_path(torch)
     vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3) if torch.cuda.is_available() else 0.0
     offload_mode = _select_offload_mode(vram_gb)
 
@@ -1346,126 +1706,256 @@ def run(
     print(
         f"relational_edit_synth {tag}: scenes={len(bps)} | source={seed_source} | reuse_base={reuse_base_from_tag} | "
         f"lightning={use_lightning} (steps={t2i_steps}/{edit_steps}, cfg={t2i_true_cfg}/{edit_true_cfg}) | "
+        f"quant={quant} bs={t2i_batch_size}/{edit_batch_size} retries={max_retries} | "
         f"vram={vram_gb:.1f}GB offload={offload_mode}",
         flush=True,
     )
 
-    # ------------------------------------------------------------------
-    # Phase 1: Base Scene Synthesis (Qwen-Image-2512, Apache-2.0) or Hub Reuse
-    # ------------------------------------------------------------------
-    if reuse_base_from_tag:
-        print(f"[Phase 1/3] Reusing base scenes from {out_repo}/{out_prefix}/{reuse_base_from_tag}...", flush=True)
-        base_images, base_relpaths = _load_reused_bases(
-            bps,
-            reuse_base_from_tag=reuse_base_from_tag,
-            out_repo=out_repo,
-            repo_type=repo_type,
-            out_prefix=out_prefix,
-            run_dir=run_dir,
-            webp_quality=webp_quality,
+    io_pool = ThreadPoolExecutor(max_workers=4)
+    io_futures: List[Future] = []
+    try:
+        # ------------------------------------------------------------------
+        # Phase 1: Base Scene Synthesis (Qwen-Image-2512, Apache-2.0) or Hub Reuse
+        # ------------------------------------------------------------------
+        if reuse_base_from_tag:
+            print(f"[Phase 1/3] Reusing base scenes from {out_repo}/{out_prefix}/{reuse_base_from_tag}...", flush=True)
+            base_images, base_relpaths = _load_reused_bases(
+                bps,
+                reuse_base_from_tag=reuse_base_from_tag,
+                out_repo=out_repo,
+                repo_type=repo_type,
+                out_prefix=out_prefix,
+                run_dir=run_dir,
+                webp_quality=webp_quality,
+            )
+        else:
+            print(f"[Phase 1/3] Loading {t2i_model_id} (lightning={use_lightning}, quant={quant}, offload={offload_mode})...", flush=True)
+            t2i_key = (
+                "t2i",
+                id(_load_t2i_pipeline),
+                t2i_model_id,
+                bool(use_lightning),
+                t2i_lora_repo,
+                t2i_lora_weight,
+                float(t2i_lora_scale),
+                offload_mode,
+                quant,
+                bool(compile_transformer),
+            )
+
+            def _load_t2i_cur():
+                kw_l: Dict[str, Any] = {
+                    "use_lightning": use_lightning,
+                    "lora_repo": t2i_lora_repo,
+                    "lora_weight": t2i_lora_weight,
+                    "lora_scale": t2i_lora_scale,
+                    "offload_mode": offload_mode,
+                }
+                if quant != "bf16":
+                    kw_l["quant"] = quant
+                if compile_transformer:
+                    kw_l["compile_transformer"] = compile_transformer
+                return _load_t2i_pipeline(t2i_model_id, **kw_l)
+
+            t2i_pipe = _get_or_load_cached_pipeline("t2i", t2i_key, _load_t2i_cur, use_cache=reuse_pipeline_cache)
+            neg_t2i = DEFAULT_NEGATIVE_PROMPT if negative_prompt is None else negative_prompt
+            base_images, base_relpaths = _run_t2i_batched(
+                t2i_pipe,
+                bps,
+                t2i_steps=int(t2i_steps),
+                t2i_true_cfg=float(t2i_true_cfg),
+                neg_t2i=neg_t2i,
+                seed=int(seed),
+                t2i_batch_size=int(t2i_batch_size),
+                run_dir=run_dir,
+                webp_quality=int(webp_quality),
+                io_pool=io_pool,
+                io_futures=io_futures,
+                torch_mod=torch,
+            )
+            del t2i_pipe
+            clear_pipeline_cache()
+
+        # ------------------------------------------------------------------
+        # Phase 2: Relational Defined-Point Edits (Qwen-Image-Edit-2511, Apache-2.0)
+        # ------------------------------------------------------------------
+        print(f"[Phase 2/3] Loading {edit_model_id} (lightning={use_lightning}, quant={quant}, offload={offload_mode})...", flush=True)
+        edit_key = (
+            "edit",
+            id(_load_edit_pipeline),
+            edit_model_id,
+            bool(use_lightning),
+            edit_lora_repo,
+            edit_lora_weight,
+            float(edit_lora_scale),
+            extra_edit_lora_repo,
+            extra_edit_lora_weight,
+            float(extra_edit_lora_scale),
+            offload_mode,
+            quant,
+            bool(compile_transformer),
         )
-    else:
-        print(f"[Phase 1/3] Loading {t2i_model_id} (lightning={use_lightning}, offload={offload_mode})...", flush=True)
-        t2i_pipe = _load_t2i_pipeline(
-            t2i_model_id,
-            use_lightning=use_lightning,
-            lora_repo=t2i_lora_repo,
-            lora_weight=t2i_lora_weight,
-            lora_scale=t2i_lora_scale,
-            offload_mode=offload_mode,
-        )
-        neg_t2i = DEFAULT_NEGATIVE_PROMPT if negative_prompt is None else negative_prompt
-        base_images = {}
-        base_relpaths = {}
+
+        def _load_edit_cur():
+            kw_e_load: Dict[str, Any] = {
+                "use_lightning": use_lightning,
+                "lora_repo": edit_lora_repo,
+                "lora_weight": edit_lora_weight,
+                "lora_scale": edit_lora_scale,
+                "extra_lora_repo": extra_edit_lora_repo,
+                "extra_lora_weight": extra_edit_lora_weight,
+                "extra_lora_scale": extra_edit_lora_scale,
+                "offload_mode": offload_mode,
+            }
+            if quant != "bf16":
+                kw_e_load["quant"] = quant
+            if compile_transformer:
+                kw_e_load["compile_transformer"] = compile_transformer
+            return _load_edit_pipeline(edit_model_id, **kw_e_load)
+
+        edit_pipe = _get_or_load_cached_pipeline("edit", edit_key, _load_edit_cur, use_cache=reuse_pipeline_cache)
+        try:
+            edit_sig_params = set(inspect.signature(edit_pipe.__call__).parameters.keys())
+        except Exception:
+            edit_sig_params = set()
+        edit_accepts_wh = ("width" in edit_sig_params) and ("height" in edit_sig_params)
+
+        edit_images: Dict[Tuple[str, str], Image.Image] = {}
+        edit_relpaths: Dict[Tuple[str, str], str] = {}
+        resolved_instructions: Dict[Tuple[str, str], str] = {}
+        retry_counts: Dict[Tuple[str, str], int] = {}
+        edits_retried = 0
+        edits_recovered = 0
+        allow_same_src_batch = int(edit_batch_size) > 1
+        eff_edit_bs = max(1, int(edit_batch_size))
+
         for si, bp in enumerate(bps):
             skey = bp["scene_key"]
-            w, h = ASPECT_BUCKETS.get(bp.get("aspect", "1:1"), (1024, 1024))
-            gen = torch.Generator(device="cpu").manual_seed(int(seed) + si * 101)
-            kw: Dict[str, Any] = {
-                "prompt": bp["base_prompt"],
-                "width": w,
-                "height": h,
-                "num_inference_steps": int(t2i_steps),
-                "true_cfg_scale": float(t2i_true_cfg),
-                "generator": gen,
-            }
-            if float(t2i_true_cfg) > 1.0 and neg_t2i:
-                kw["negative_prompt"] = neg_t2i
-            t_s = time.time()
-            with torch.inference_mode():
-                im = t2i_pipe(**kw).images[0].convert("RGB")
-            rel = f"images/{skey}__base.webp"
-            im.save(run_dir / rel, format="WEBP", quality=int(webp_quality), method=4)
-            base_images[skey] = im
-            base_relpaths[skey] = rel
-            print(f"  [Base {si+1}/{len(bps)}] {skey} ({w}x{h}) in {time.time()-t_s:.1f}s", flush=True)
+            base_im = base_images[skey]
+            bw, bh = base_im.size
+            ops = list((bp.get("edits") or [])[:max_edits_per_scene])
+            full_instrs = [
+                " ".join(p.strip() for p in (instruction_prefix, op["instruction"], instruction_suffix) if p and p.strip())
+                for op in ops
+            ]
+            seed_vals = [int(seed) + si * 101 + (ei + 1) * 17 for ei in range(len(ops))]
 
-        del t2i_pipe
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
+            for op, fi in zip(ops, full_instrs):
+                resolved_instructions[(skey, op["op_id"])] = fi
 
-    # ------------------------------------------------------------------
-    # Phase 2: Relational Defined-Point Edits (Qwen-Image-Edit-2511, Apache-2.0)
-    # ------------------------------------------------------------------
-    print(f"[Phase 2/3] Loading {edit_model_id} (lightning={use_lightning}, offload={offload_mode})...", flush=True)
-    edit_pipe = _load_edit_pipeline(
-        edit_model_id,
-        use_lightning=use_lightning,
-        lora_repo=edit_lora_repo,
-        lora_weight=edit_lora_weight,
-        lora_scale=edit_lora_scale,
-        extra_lora_repo=extra_edit_lora_repo,
-        extra_lora_weight=extra_edit_lora_weight,
-        extra_lora_scale=extra_edit_lora_scale,
-        offload_mode=offload_mode,
-    )
-    try:
-        edit_sig_params = set(inspect.signature(edit_pipe.__call__).parameters.keys())
-    except Exception:
-        edit_sig_params = set()
-    edit_accepts_wh = ("width" in edit_sig_params) and ("height" in edit_sig_params)
+            # Generate edits in same-source star-burst batches (encodes base_im once per batch when supported!)
+            t_scene = time.time()
+            cand_ims: List[Image.Image] = []
+            for b0 in range(0, len(ops), eff_edit_bs):
+                sub_instrs = full_instrs[b0 : b0 + eff_edit_bs]
+                sub_seeds = seed_vals[b0 : b0 + eff_edit_bs]
+                batch_ims, allow_same_src_batch = _run_same_source_edit_batch(
+                    edit_pipe,
+                    base_im=base_im,
+                    instructions=sub_instrs,
+                    seed_vals=sub_seeds,
+                    bw=bw,
+                    bh=bh,
+                    edit_accepts_wh=edit_accepts_wh,
+                    edit_steps=int(edit_steps),
+                    edit_true_cfg=float(edit_true_cfg),
+                    edit_guidance_scale=float(edit_guidance_scale),
+                    edit_negative_prompt=str(edit_negative_prompt),
+                    allow_batched=allow_same_src_batch,
+                    torch_mod=torch,
+                )
+                cand_ims.extend(batch_ims)
+            scene_dt = time.time() - t_scene
 
-    edit_images: Dict[Tuple[str, str], Image.Image] = {}
-    edit_relpaths: Dict[Tuple[str, str], str] = {}
-    resolved_instructions: Dict[Tuple[str, str], str] = {}
-    for si, bp in enumerate(bps):
-        skey = bp["scene_key"]
-        base_im = base_images[skey]
-        bw, bh = base_im.size
-        for ei, op in enumerate((bp.get("edits") or [])[:max_edits_per_scene]):
-            oid = op["op_id"]
-            full_instr = " ".join(p.strip() for p in (instruction_prefix, op["instruction"], instruction_suffix) if p and p.strip())
-            resolved_instructions[(skey, oid)] = full_instr
-            gen = torch.Generator(device="cpu").manual_seed(int(seed) + si * 101 + (ei + 1) * 17)
-            kw_e: Dict[str, Any] = {
-                "image": [base_im],
-                "prompt": full_instr,
-                "num_inference_steps": int(edit_steps),
-                "true_cfg_scale": float(edit_true_cfg),
-                "guidance_scale": float(edit_guidance_scale),
-                "negative_prompt": str(edit_negative_prompt),
-                "num_images_per_prompt": 1,
-                "generator": gen,
-            }
-            if edit_accepts_wh:
-                kw_e["width"] = bw
-                kw_e["height"] = bh
-            t_e = time.time()
-            with torch.inference_mode():
-                eim = edit_pipe(**kw_e).images[0].convert("RGB")
-            if eim.size != base_im.size:
-                eim = eim.resize(base_im.size, Image.LANCZOS)
-            rel = f"images/{skey}__{oid}.webp"
-            eim.save(run_dir / rel, format="WEBP", quality=int(webp_quality), method=4)
-            edit_images[(skey, oid)] = eim
-            edit_relpaths[(skey, oid)] = rel
-            print(f"  [Edit {si+1}/{len(bps)}.{ei+1}] {skey}__{oid} ({op['op_type']}) in {time.time()-t_e:.1f}s", flush=True)
+            # Inline fast pixel QC gate + deterministic seed retry while edit_pipe is still hot in VRAM!
+            for ei, (op, fi, eim) in enumerate(zip(ops, full_instrs, cand_ims)):
+                oid = op["op_id"]
+                otype = op["op_type"]
+                n_retried = 0
+                if int(max_retries) > 0:
+                    fast_ev = evaluate_relational_edit_pair(
+                        base_im,
+                        eim,
+                        op_type=otype,
+                        expected_region=op.get("expected_region", "center"),
+                        depth_base=None,
+                        depth_edit=None,
+                        max_bg_l1_localized=max_bg_l1_localized,
+                        max_bg_l1_mobility=max_bg_l1_mobility,
+                        min_diff_area=min_diff_area,
+                        max_diff_area_localized=max_diff_area_localized,
+                        min_optics_depth_corr=min_optics_depth_corr,
+                    )
+                    if (not fast_ev["gate_passed"]) and _is_retryable_reject(fast_ev.get("reject_reason")):
+                        for r_idx in range(1, int(max_retries) + 1):
+                            n_retried += 1
+                            edits_retried += 1
+                            retry_seed = seed_vals[ei] + r_idx * 7919
+                            alt_im = _call_single_edit(
+                                edit_pipe,
+                                base_im=base_im,
+                                instruction=fi,
+                                bw=bw,
+                                bh=bh,
+                                edit_accepts_wh=edit_accepts_wh,
+                                edit_steps=int(edit_steps),
+                                edit_true_cfg=float(edit_true_cfg),
+                                edit_guidance_scale=float(edit_guidance_scale),
+                                edit_negative_prompt=str(edit_negative_prompt),
+                                seed_val=retry_seed,
+                                torch_mod=torch,
+                            )
+                            alt_ev = evaluate_relational_edit_pair(
+                                base_im,
+                                alt_im,
+                                op_type=otype,
+                                expected_region=op.get("expected_region", "center"),
+                                depth_base=None,
+                                depth_edit=None,
+                                max_bg_l1_localized=max_bg_l1_localized,
+                                max_bg_l1_mobility=max_bg_l1_mobility,
+                                min_diff_area=min_diff_area,
+                                max_diff_area_localized=max_diff_area_localized,
+                                min_optics_depth_corr=min_optics_depth_corr,
+                            )
+                            if alt_ev["gate_passed"]:
+                                eim = alt_im
+                                edits_recovered += 1
+                                print(
+                                    f"  [RETRY RECOVERED] {skey}__{oid}: {fast_ev['reject_reason']} -> PASS (attempt {r_idx})",
+                                    flush=True,
+                                )
+                                break
+                            # Keep retry if original collapsed/noop and retry has valid integrity + larger clean diff
+                            if (not fast_ev.get("integrity", {}).get("integrity_passed", True)) and alt_ev.get("integrity", {}).get("integrity_passed", True):
+                                eim, fast_ev = alt_im, alt_ev
 
-    del edit_pipe
-    gc.collect()
-    if torch.cuda.is_available():
-        torch.cuda.empty_cache()
+                rel = f"images/{skey}__{oid}.webp"
+                io_futures.append(io_pool.submit(_save_webp_file, eim, run_dir / rel, int(webp_quality)))
+                edit_images[(skey, oid)] = eim
+                edit_relpaths[(skey, oid)] = rel
+                retry_counts[(skey, oid)] = n_retried
+                print(
+                    f"  [Edit {si+1}/{len(bps)}.{ei+1}] {skey}__{oid} ({otype}) "
+                    f"in {scene_dt/max(len(ops), 1):.1f}s" + (f" [retries={n_retried}]" if n_retried else ""),
+                    flush=True,
+                )
+
+        if not reuse_pipeline_cache:
+            del edit_pipe
+            clear_pipeline_cache()
+        else:
+            # Keep resident edit_pipe cached ONLY when no Depth model needs to share tight VRAM (<68 GB)
+            del edit_pipe
+            if depth_model_id and vram_gb < 68.0:
+                clear_pipeline_cache()
+
+        # Drain all background WebP writes cleanly before Phase 3 & Hub shipping
+        for fut in io_futures:
+            fut.result()
+        io_futures.clear()
+    finally:
+        io_pool.shutdown(wait=True)
 
     # ------------------------------------------------------------------
     # Phase 3: Depth-Anything-V2 + Geometric Lock Verification + Contact Sheets
@@ -1536,19 +2026,39 @@ def run(
             short_lbl = f"{status_tag} {otype[:10]} bg={ev['bg_stability_l1']:.3f} a={ev['diff_area_frac']:.2f}"
             row_tiles.append((eim, short_lbl))
             if first_local_overlay is None and otype not in ("optics_shift", "camera_angle"):
-                ov = render_diff_overlay(base_im, eim, ev.get("diff_bbox_xyxy_norm") or [])
+                ov = render_diff_overlay(base_im, eim, ev.get("edit_bbox") or ev.get("diff_bbox_xyxy_norm") or [])
                 first_local_overlay = (ov, f"MASK {oid[:18]} hit={int(ev['edit_point_centroid_hit'])}")
 
             instr_used = resolved_instructions[(skey, oid)]
+            delta = op.get("scenedoc_delta") or {}
+            edit_family, edit_subtask = classify_edit_taxonomy(
+                otype, scenedoc_delta=delta, tier=str(op.get("tier") or ""), op_id=oid
+            )
+            avoid_terms = op.get("avoid_terms") or extract_avoid_terms(
+                otype,
+                target_entity=str(op.get("target_entity") or ""),
+                scenedoc_delta=delta,
+                instruction=instr_used,
+                op_id=oid,
+                tier=str(op.get("tier") or ""),
+                direction="forward",
+            )
             edit_recs.append({
                 "pair_id": f"{tag}__{skey}__{oid}",
                 "op_id": oid,
                 "op_type": otype,
+                "edit_family": edit_family,
+                "edit_subtask": edit_subtask,
+                "edit_bbox": ev["edit_bbox"],
+                "diff_l1": ev["diff_l1"],
+                "bg_preservation_l1": ev["bg_preservation_l1"],
+                "avoid_terms": list(avoid_terms),
+                "retry_count": int(retry_counts.get((skey, oid), 0)),
                 "target_entity": op.get("target_entity", ""),
                 "expected_region": op.get("expected_region", "center"),
                 "instruction": instr_used,
-                "scenedoc_delta": op.get("scenedoc_delta") or {},
-                "dst_scenedoc": apply_scenedoc_delta(bp.get("base_scenedoc", ""), op.get("scenedoc_delta") or {}, instr_used),
+                "scenedoc_delta": delta,
+                "dst_scenedoc": apply_scenedoc_delta(bp.get("base_scenedoc", ""), delta, instr_used),
                 "edit_image_relpath": edit_relpaths[(skey, oid)],
                 "metrics": ev,
                 "gate_passed": ev["gate_passed"],
@@ -1610,9 +2120,12 @@ def run(
         "edit_steps": edit_steps,
         "t2i_true_cfg": t2i_true_cfg,
         "edit_true_cfg": edit_true_cfg,
+        "quant": quant,
         "scenes": len(records),
         "edits_total": tot_edits,
         "edits_passed": tot_pass,
+        "edits_retried": edits_retried,
+        "edits_recovered_by_retry": edits_recovered,
         "pass_rate": round(tot_pass / max(tot_edits, 1), 4),
         "by_op_type": {k: {"passed": pass_by_op[k], "total": total_by_op[k]} for k in sorted(total_by_op)},
         "reject_reasons": dict(reject_reasons),
@@ -1627,7 +2140,7 @@ def run(
         f"# Relational Edit Extraction Audit — `{tag}`",
         "",
         f"- **Models**: `{t2i_model_id}` + `{edit_model_id}` (`Apache-2.0`, `lightning={use_lightning}`, steps `{t2i_steps}/{edit_steps}`, cfg `{t2i_true_cfg}/{edit_true_cfg}`)",
-        f"- **Scenes**: `{len(records)}` | **Edits Passed**: **`{tot_pass}/{tot_edits}` (`{summary['pass_rate']:.1%}`)** | **Elapsed**: `{elapsed_s:.1f}s`",
+        f"- **Scenes**: `{len(records)}` | **Edits Passed**: **`{tot_pass}/{tot_edits}` (`{summary['pass_rate']:.1%}`)** | **Retries Recovered**: `{edits_recovered}/{edits_retried}` | **Elapsed**: `{elapsed_s:.1f}s`",
         "",
         "| Edit Axis | Passed | Total | Pass Rate |",
         "| --- | ---: | ---: | ---: |",
@@ -1652,4 +2165,5 @@ def run(
         summary["shipped_repo"] = shipped_repo
         print(f"  shipped: {shipped_repo}/{repo_folder} ({commit_url})", flush=True)
     return summary
+
 
