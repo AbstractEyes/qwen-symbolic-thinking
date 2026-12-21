@@ -596,3 +596,38 @@ def test_same_source_batch_caches_nested_layout_after_single_list_rejects():
     assert ok2 is True and len(out2) == 2
     assert seen_shapes == ["nested_list_ok"]
 
+
+def test_clear_pipeline_cache_evicts_to_cpu_and_place_oom_recovery():
+    moved = []
+
+    class FakePipe:
+        def __init__(self, fail_cuda: bool = False):
+            self.fail_cuda = fail_cuda
+            self.offloaded = False
+
+        def to(self, device=None, dtype=None):
+            moved.append((device, dtype))
+            if self.fail_cuda and device == "cuda":
+                class OutOfMemoryError(RuntimeError):
+                    pass
+                raise OutOfMemoryError("CUDA out of memory")
+            return self
+
+        def enable_model_cpu_offload(self):
+            self.offloaded = True
+
+    res.clear_pipeline_cache()
+    p_old = FakePipe()
+    res._PIPELINE_CACHE["edit"] = (("k1",), p_old)
+    res.clear_pipeline_cache()
+    assert ("cpu", None) in moved, moved
+    assert not res._PIPELINE_CACHE
+
+    # On OOM during resident pipe.to('cuda'), _place_pipeline evicts to CPU and falls back to model CPU offload!
+    moved.clear()
+    p_oom = FakePipe(fail_cuda=True)
+    res._place_pipeline(p_oom, "none")
+    assert p_oom.offloaded is True
+    assert any(d == "cpu" for d, _ in moved), moved
+
+

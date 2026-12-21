@@ -477,9 +477,26 @@ def _run_marked(spec: dict, lane: str, repo: str, out_dir: str, repo_type: str =
         else:
             result = run_spec(spec, lane, repo, out_dir, repo_type=repo_type, **extra)
     except Exception as e:
+        tb_tail = traceback.format_exc()[-3000:]
         result = {"status": "failed", "lane": lane, "spec": spec, "error": f"{type(e).__name__}: {str(e)[:500]}",
-                  "traceback": traceback.format_exc()[-3000:]}
+                  "traceback": tb_tail}
         print(f"[{lane}] FAILED {spec['name']}: {result['error']}", flush=True)
+        # Release stack frames immediately so a failed GPU run never pins 40-55 GB of zombie tensors in VRAM!
+        try:
+            if e.__traceback__ is not None:
+                traceback.clear_frames(e.__traceback__)
+        except Exception:
+            pass
+        try:
+            import gc as _gc
+            _gc.collect()
+            _gc.collect()
+            import torch as _torch
+            if _torch.cuda.is_available():
+                _torch.cuda.synchronize()
+                _torch.cuda.empty_cache()
+        except Exception:
+            pass
     else:
         if result.get("status") == "failed":     # a run that judged its own result (a smoke past its limits)
             print(f"[{lane}] FAILED {spec['name']}: {result.get('error')}", flush=True)

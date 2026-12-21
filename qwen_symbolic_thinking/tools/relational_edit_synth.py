@@ -924,16 +924,41 @@ LIGHTNING_SCHEDULER_CONFIG: Dict[str, Any] = {
 _PIPELINE_CACHE: Dict[str, Tuple[Tuple[Any, ...], Any]] = {}
 
 
-def clear_pipeline_cache() -> None:
-    """Release any resident cached T2I/Edit pipeline and reclaim CUDA memory."""
-    if not _PIPELINE_CACHE:
+def _evict_pipeline_from_cuda(pipe) -> None:
+    """Explicitly relocate every module of a diffusers pipeline off CUDA -> CPU so zero zombie VRAM lingers."""
+    if pipe is None:
         return
-    _PIPELINE_CACHE.clear()
+    try:
+        if hasattr(pipe, "to"):
+            pipe.to("cpu")
+    except Exception:
+        pass
+    for attr in ("transformer", "text_encoder", "text_encoder_2", "vae", "vision_encoder", "unet"):
+        mod = getattr(pipe, attr, None)
+        if mod is not None and hasattr(mod, "to"):
+            try:
+                mod.to("cpu")
+            except Exception:
+                pass
+
+
+def clear_pipeline_cache() -> None:
+    """Release any resident cached T2I/Edit pipeline, explicitly move weights off CUDA, and reclaim GPU memory."""
+    if _PIPELINE_CACHE:
+        evicted = list(_PIPELINE_CACHE.values())
+        _PIPELINE_CACHE.clear()
+        for _, pipe in evicted:
+            _evict_pipeline_from_cuda(pipe)
+        del evicted
+    gc.collect()
     gc.collect()
     try:
         import torch
         if torch.cuda.is_available():
+            torch.cuda.synchronize()
             torch.cuda.empty_cache()
+            if hasattr(torch.cuda, "ipc_collect"):
+                torch.cuda.ipc_collect()
     except Exception:
         pass
 
@@ -984,13 +1009,39 @@ def _apply_optional_quant_and_compile(pipe, *, quant: str = "bf16", compile_tran
 
 
 def _place_pipeline(pipe, offload_mode: str) -> None:
-    """Place a 20B Qwen-Image pipeline cleanly based on available GPU VRAM."""
+    """Place a 20B Qwen-Image pipeline cleanly based on available GPU VRAM, with strict bf16 & OOM offload fallback."""
     if offload_mode == "sequential":
         pipe.enable_sequential_cpu_offload()
     elif offload_mode == "model":
         pipe.enable_model_cpu_offload()
     else:
-        pipe.to("cuda")
+        try:
+            try:
+                import torch
+                pipe.to(device="cuda", dtype=torch.bfloat16)
+            except (ImportError, TypeError):
+                pipe.to("cuda")
+        except Exception as exc:
+            if "OutOfMemoryError" in type(exc).__name__:
+                print(
+                    f"  [OOM RECOVERY] Resident pipe.to('cuda') hit OOM ({str(exc)[:120]}); "
+                    f"evicting to CPU and falling back to enable_model_cpu_offload()",
+                    flush=True,
+                )
+                _evict_pipeline_from_cuda(pipe)
+                gc.collect()
+                gc.collect()
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.synchronize()
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                if hasattr(pipe, "enable_model_cpu_offload"):
+                    pipe.enable_model_cpu_offload()
+                    return
+            raise
 
 
 def _select_offload_mode(vram_gb: float) -> str:
@@ -1888,6 +1939,7 @@ def run(
                 io_futures=io_futures,
                 torch_mod=torch,
             )
+            _evict_pipeline_from_cuda(t2i_pipe)
             del t2i_pipe
             clear_pipeline_cache()
 
@@ -2060,6 +2112,7 @@ def run(
                 )
 
         if not reuse_pipeline_cache:
+            _evict_pipeline_from_cuda(edit_pipe)
             del edit_pipe
             clear_pipeline_cache()
         else:
@@ -2096,6 +2149,11 @@ def run(
             preds = depth_est.predict_batch(all_ims[i0 : i0 + 16])
             for k, (d01, _nrm) in zip(all_keys[i0 : i0 + 16], preds):
                 depth_cache[k] = d01
+        if getattr(depth_est, "model", None) is not None and hasattr(depth_est.model, "to"):
+            try:
+                depth_est.model.to("cpu")
+            except Exception:
+                pass
         del depth_est
         gc.collect()
         if torch.cuda.is_available():

@@ -13,7 +13,7 @@ NB_DIR = Path(__file__).resolve().parents[1] / "notebooks"
 
 
 def test_version_and_extraction_repo_distinct_from_model_repo():
-    assert __version__ == "0.1.94"
+    assert __version__ == "0.1.95"
     assert EXTRACTION_REPO == "AbstractPhil/qwen-thinking-images"
     assert EXTRACTION_REPO != REPO
 
@@ -107,7 +107,7 @@ def test_extraction_notebooks_target_dataset_repo_and_v0185():
     ):
         nb = json.loads((NB_DIR / nb_name).read_text(encoding="utf-8"))
         src = "\n".join("".join(c.get("source") or []) for c in nb["cells"])
-        assert "qwen-symbolic-thinking@v0.1.94" in src, nb_name
+        assert "qwen-symbolic-thinking@v0.1.95" in src, nb_name
         assert "EXTRACTION_REPO" in src, nb_name
         assert 'QUEUE_REPO_TYPE = "dataset"' in src, nb_name
         assert "repo=QUEUE_REPO, repo_type=QUEUE_REPO_TYPE" in src, nb_name
@@ -123,7 +123,7 @@ def test_relational_edit_notebook_valid_ast_and_prep_repo():
     for i, code in enumerate(code_cells):
         ast.parse(code, filename=f"qwen_relational_edit_synth.ipynb#cell{i}")
     full_src = "\n".join(code_cells)
-    assert "qwen-symbolic-thinking@v0.1.94" in full_src
+    assert "qwen-symbolic-thinking@v0.1.95" in full_src
     assert "PREP_DATASET_REPO" in full_src
     assert 'LANE = "relational_edit_v1"' in full_src
     assert 'QUEUE_REPO_TYPE = "dataset"' in full_src
