@@ -631,3 +631,80 @@ def test_clear_pipeline_cache_evicts_to_cpu_and_place_oom_recovery():
     assert any(d == "cpu" for d, _ in moved), moved
 
 
+def test_load_reused_bases_local_first_and_parallel_https(tmp_path, monkeypatch):
+    import io as _io
+    import urllib.request
+    import huggingface_hub
+
+    # Prepare one local base in sibling tag folder and one remote base served via mocked HTTPS
+    prev_dir = tmp_path / "RE_base_tag" / "images"
+    prev_dir.mkdir(parents=True)
+    im_local = _textured_base(64, 64)
+    im_local.save(prev_dir / "sc_local__base.webp", format="WEBP", quality=90)
+
+    im_remote = _textured_base(64, 64)
+    buf = _io.BytesIO()
+    im_remote.save(buf, format="WEBP", quality=90)
+    remote_bytes = buf.getvalue()
+
+    im_fb = _textured_base(64, 64)
+    fb_path = tmp_path / "hub_cached_fb.webp"
+    im_fb.save(fb_path, format="WEBP", quality=90)
+
+    monkeypatch.setattr(res.hub, "token", lambda: "hf_test_tok")
+
+    https_urls = []
+    hub_calls = []
+
+    class _FakeResp:
+        def __init__(self, content: bytes):
+            self._content = content
+
+        def read(self):
+            return self._content
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    def _fake_urlopen(req, timeout=30):
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        https_urls.append(url)
+        if "sc_remote__base.webp" in url:
+            return _FakeResp(remote_bytes)
+        raise RuntimeError("simulated HTTP 503")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(
+        huggingface_hub,
+        "hf_hub_download",
+        lambda repo, filename, **kw: (hub_calls.append(filename), str(fb_path))[1],
+    )
+
+    run_dir = tmp_path / "RE_star_tag"
+    bps = [
+        {"scene_key": "sc_local"},
+        {"scene_key": "sc_remote"},
+        {"scene_key": "sc_fallback"},
+    ]
+    ims, rels = res._load_reused_bases(
+        bps,
+        reuse_base_from_tag="RE_base_tag",
+        out_repo="AbstractPhil/qwen-image-edit-extractions-prep",
+        repo_type="dataset",
+        out_prefix="extractions/relational_edit_v1",
+        run_dir=run_dir,
+        webp_quality=90,
+        max_workers=4,
+    )
+    assert set(ims.keys()) == {"sc_local", "sc_remote", "sc_fallback"}
+    assert rels["sc_local"] == "images/sc_local__base.webp"
+    assert (run_dir / "images/sc_local__base.webp").is_file()
+    assert (run_dir / "images/sc_remote__base.webp").read_bytes() == remote_bytes
+    assert (run_dir / "images/sc_fallback__base.webp").is_file()
+    # Local file must NOT hit HTTPS or hf_hub_download; remote file must NOT hit hf_hub_download!
+    assert not any("sc_local" in u for u in https_urls)
+    assert any("sc_remote" in u for u in https_urls)
+    assert len(hub_calls) == 1 and "sc_fallback" in hub_calls[0]

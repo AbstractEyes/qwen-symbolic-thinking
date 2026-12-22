@@ -26,6 +26,7 @@ import json
 import math
 import os
 import re
+import shutil
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
@@ -1324,25 +1325,99 @@ def _load_reused_bases(
     out_prefix: str,
     run_dir: Path,
     webp_quality: int,
+    max_workers: int = 16,
 ) -> Tuple[Dict[str, Image.Image], Dict[str, str]]:
-    """Download previously synthesized base scenes from HF Hub for apples-to-apples edit iteration."""
-    from huggingface_hub import hf_hub_download
+    """Load previously synthesized base scenes fast: local SSD first, then parallel direct HTTPS (bypassing per-file Xet overhead), with Hub fallback."""
+    import urllib.request
+    from huggingface_hub import hf_hub_download, hf_hub_url
 
+    t0 = time.time()
     tok = hub.token()
     src_folder = f"{out_prefix.strip('/')}/{reuse_base_from_tag}"
+    local_base_root = run_dir.parent / reuse_base_from_tag
+    (run_dir / "images").mkdir(parents=True, exist_ok=True)
+
     base_images: Dict[str, Image.Image] = {}
     base_relpaths: Dict[str, str] = {}
+    remote_queue: List[Tuple[str, str, Path]] = []
+    n_local = 0
+    n_https = 0
+    n_fallback = 0
+
+    # 1. Local-first reuse (0.02s when base run just finished in the same session, zero re-encoding)
     for bp in bps:
         skey = bp["scene_key"]
         rel = f"images/{skey}__base.webp"
-        lp = hub.with_retries(
-            lambda r=f"{src_folder}/{rel}": hf_hub_download(out_repo, r, repo_type=repo_type, token=tok),
-            f"reuse base {skey}",
-        )
-        im = Image.open(lp).convert("RGB")
-        im.save(run_dir / rel, format="WEBP", quality=int(webp_quality), method=4)
-        base_images[skey] = im
-        base_relpaths[skey] = rel
+        dst = run_dir / rel
+        local_src = local_base_root / rel
+        hit_path: Optional[Path] = None
+        if dst.is_file() and dst.stat().st_size > 100:
+            hit_path = dst
+        elif local_src.is_file() and local_src.stat().st_size > 100:
+            shutil.copy2(local_src, dst)
+            hit_path = dst
+        if hit_path is not None:
+            try:
+                with Image.open(hit_path) as im0:
+                    base_images[skey] = im0.convert("RGB")
+                base_relpaths[skey] = rel
+                n_local += 1
+                continue
+            except Exception:
+                pass
+        remote_queue.append((skey, rel, dst))
+
+    # 2. Parallel direct HTTPS download via stdlib urllib (bypasses ~10.3s/file hf_xet per-file stall)
+    if remote_queue:
+        headers = {"Authorization": f"Bearer {tok}"} if tok else {}
+
+        def _fetch_one(item: Tuple[str, str, Path]) -> Tuple[str, str, Image.Image, str]:
+            skey, rel, dst = item
+            hub_rel = f"{src_folder}/{rel}"
+            url = hf_hub_url(out_repo, hub_rel, repo_type=repo_type)
+            last_err: Optional[Exception] = None
+            for attempt in range(3):
+                try:
+                    req = urllib.request.Request(url, headers=headers)
+                    with urllib.request.urlopen(req, timeout=30) as resp:
+                        data = resp.read()
+                    if len(data) > 100:
+                        with Image.open(io.BytesIO(data)) as im0:
+                            im = im0.convert("RGB")
+                        dst.write_bytes(data)
+                        return skey, rel, im, "https"
+                    last_err = RuntimeError(f"short body ({len(data)}B)")
+                except Exception as exc:
+                    last_err = exc
+                time.sleep(0.4 * (attempt + 1))
+
+            # Fallback to huggingface_hub if direct HTTPS failed
+            lp = hub.with_retries(
+                lambda r=hub_rel: hf_hub_download(out_repo, r, repo_type=repo_type, token=tok),
+                f"reuse base {skey} (after direct HTTPS err: {last_err})",
+            )
+            with Image.open(lp) as im0:
+                im = im0.convert("RGB")
+            if str(lp).lower().endswith(".webp"):
+                shutil.copy2(lp, dst)
+            else:
+                im.save(dst, format="WEBP", quality=int(webp_quality), method=4)
+            return skey, rel, im, "hub_fallback"
+
+        with ThreadPoolExecutor(max_workers=max(1, min(int(max_workers), len(remote_queue)))) as pool:
+            for skey, rel, im, via in pool.map(_fetch_one, remote_queue):
+                base_images[skey] = im
+                base_relpaths[skey] = rel
+                if via == "https":
+                    n_https += 1
+                else:
+                    n_fallback += 1
+
+    print(
+        f"  Loaded {len(base_images)} reused bases in {time.time() - t0:.2f}s "
+        f"(local={n_local}, https={n_https}, hub_fallback={n_fallback})",
+        flush=True,
+    )
     return base_images, base_relpaths
 
 
